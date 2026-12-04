@@ -1,0 +1,88 @@
+# Tag
+
+A small self-hosted web app that keeps your movie and TV library's metadata complete. Point it at your media folders and it fills in whatever is missing, in the file names Kodi, Jellyfin, Emby and Plex (with local assets) understand:
+
+- **Movies:** `movie.nfo`, `clearlogo.png`, `poster.jpg`, `fanart.jpg`
+- **TV shows:** `tvshow.nfo`, `clearlogo.png`, `poster.jpg`, `fanart.jpg`, `banner.jpg`, `seasonNN-poster.jpg` (and season banners when one exists), plus each episode's `<video>.nfo` and `<video>-thumb.jpg`
+
+Artwork comes from [fanart.tv](https://fanart.tv), [TMDB](https://www.themoviedb.org) and [TheTVDB](https://thetvdb.com); NFO details from TMDB (movies) and TheTVDB (shows and episodes).
+
+![Tag's library page](screenshot.png)
+
+## What it does
+
+- **Fills in, never replaces.** Tag only creates files that don't exist. Pictures and NFOs you already have, or change yourself, stay exactly as they are.
+- **Works as things arrive.** New movie folders and new episodes are filled in about a minute after they settle. Anything no provider has yet is checked again daily for a week, then weekly, then monthly.
+- **Lets you choose.** Every title has Logo, Poster, Fanart and Info buttons; shows also have Seasons (season posters and banners, then each episode's picture and NFO). Pick from every option the providers have, or upload your own.
+- **Edits NFOs safely.** The NFO editor changes only the fields you edit and keeps everything else in the file. "Fill from TMDB/TheTVDB" proposes values; "Edit XML" edits the file directly.
+- **Keeps backups.** Whenever Tag replaces a file because you asked it to, the old one is kept in its data folder.
+- **Shows what's missing.** Each row lists what's missing, and the Missing items filter shows only incomplete titles. The Movies and TV Shows buttons have a green or red light for the health of their folders.
+
+## Before you start
+
+- **Your own API keys** (all free for personal use, check each site's terms):
+  - fanart.tv: a personal API key from your [fanart.tv account](https://fanart.tv/get-an-api-key/)
+  - TMDB: an API key or read access token from your [TMDB account settings](https://www.themoviedb.org/settings/api)
+  - TheTVDB: an API key from [TheTVDB](https://thetvdb.com/api-information)
+- **Folders named the usual way:** one folder per movie (`Inception (2010)/Inception (2010).mkv`), one per show with `Season 1` or `Specials` folders and `S01E02` in episode file names. Existing NFOs with TMDB, IMDb or TVDB IDs are used first; otherwise Tag searches by the folder's title and year and asks you when it isn't sure. A TVDB ID in a show's folder name (`tvdb-355567`) also works.
+- **Docker** (Docker Compose), on a NAS or any always-on computer. Tag is light: it runs comfortably with a 192 MB memory limit and uses almost no CPU when idle.
+
+## Install
+
+```bash
+git clone https://github.com/dsnyder-cloud/tag.git
+cd tag
+mkdir -p data
+```
+
+Edit `compose.yaml`:
+
+1. Under `volumes`, change `/path/to/your/media` to the folder that holds your `Movies` and `TV Shows` folders.
+2. Set `user` to the user and group that own your media (run `id` on the server and use the `uid:gid` numbers it shows for the account that owns your media). Tag writes its files as this user.
+
+Then:
+
+```bash
+docker compose up -d --build
+```
+
+Open `http://YOUR-SERVER-ADDRESS:8787`, click the gear, and:
+
+1. Paste your three API keys and press **Check keys**.
+2. Under **Folders to watch**, check the folders and whether each is Movies or TV Shows (add more with **Add a folder**).
+3. Save. Tag scans the folders and starts filling in. You can watch the rows change.
+
+To stop automatic filling, set **Fill in missing items** to Off in Settings; everything is then done only when you press a button.
+
+## Important: home network only
+
+Tag has **no login**. Anyone who can open its page can change files in your media folders. Run it on your home network only and don't expose its port to the internet (no port forwarding). If you want to reach it from outside, use a VPN to your home network.
+
+Tag only answers requests addressed to an IP address or `localhost`. If you open it by a host name, add that name to `TAG_ALLOWED_HOSTS` in `compose.yaml`.
+
+## Radarr and Sonarr
+
+If you use them, turn off their metadata (Settings › Metadata in each), or they may rewrite NFOs and pictures that Tag filled in or you edited. Tag can also use them to identify folders: uncomment the `RADARR_*` and `SONARR_*` lines in `compose.yaml` and put each API key in a file in `./secrets`.
+
+## Updating
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+Settings, backups and the library state are in `./data`.
+
+## Development
+
+Python 3.9 or newer (the container uses 3.13) and one package, Pillow (pinned in `requirements.txt`); no frontend build step. Run the tests with:
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## Credits and licence
+
+Tag is a personal side project, shared as-is under the [MIT licence](LICENSE). It is not affiliated with fanart.tv, TMDB or TheTVDB.
+
+This product uses the TMDB API but is not endorsed or certified by TMDB. Metadata and artwork are also provided by TheTVDB (please consider supporting them) and fanart.tv; images remain the property of their creators.

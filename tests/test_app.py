@@ -1,0 +1,822 @@
+import hashlib
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+import time
+import threading
+import unittest
+from unittest import mock
+import urllib.parse
+import zlib
+
+import app
+
+
+def png(red=100):
+    def chunk(kind, value):
+        return struct.pack(">I", len(value)) + kind + value + struct.pack(">I", zlib.crc32(kind+value) & 0xffffffff)
+    return app.PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes([0, red, 0, 0, 255, 0, 0, 0, 0]))) + chunk(b"IEND", b"")
+
+
+def jpeg(width=1920, height=1080, fill=b"pixels"):
+    sof = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, height, width, 1) + b"\x01\x11\x00"
+    return b"\xff\xd8" + b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" + sof + b"\xff\xda" + struct.pack(">H", 8) + b"\x01\x01\x00\x00\x3f\x00" + fill + b"\xff\xd9"
+
+
+def candidate(identifier="1", lang="en", width=800, height=310, likes=2):
+    return {"id": identifier, "lang": lang, "width": str(width), "height": str(height), "likes": str(likes), "url": "https://assets.fanart.tv/fanart/movies/1/hdmovielogo/test.png"}
+
+
+class FakeServices:
+    def __init__(self):
+        self.art = {"movie": app.rank_candidates({"hdmovielogo": [candidate()]}), "tv": app.rank_candidates({"hdtvlogo": [candidate()]}, "tv")}
+        self.lookup = []
+        self.existing = []
+        self.calls = []
+        self.failure = None
+    def artwork(self, identity, media_type="movie"):
+        self.calls.append((identity, media_type))
+        if self.failure:
+            raise self.failure
+        return self.art[media_type]
+    def download(self, url):
+        return png()
+    def fanart_payload(self, identity, media_type="movie"):
+        self.calls.append(("fanart.tv", identity, media_type))
+        image = lambda i, w, h, lang="", **extra: {"id": i, "url": "https://assets.fanart.tv/fanart/" + i + ".jpg", "width": str(w), "height": str(h), "likes": "1", "lang": lang, **extra}
+        if media_type == "tv":
+            return {"showbackground": [image("41", 1920, 1080)], "tvposter": [image("21", 1000, 1426, "en")], "tvbanner": [image("22", 1000, 185, "en")],
+                    "seasonposter": [image("31", 1000, 1426, "en", season="1"), image("32", 1000, 1426, "en", season="2")], "seasonbanner": [image("33", 1000, 185, "en", season="1")]}
+        return {"moviebackground": [image("7", 1920, 1080)], "movie4kbackground": [image("8", 3840, 2160)],
+                "movieposter": [image("9", 1000, 1426, "en"), image("10", 2000, 2852, "fr")]}
+    def tmdb_images(self, identity, media_type="movie", tmdb_hint=None, season=None, episode=None):
+        self.calls.append(("TMDB", identity, media_type, tmdb_hint, season, episode))
+        if getattr(self, "tmdb_error", None):
+            raise self.tmdb_error
+        return {"backdrops": [{"file_path": "/abcdEF12.jpg", "width": 2560, "height": 1440, "vote_count": 9, "iso_639_1": None}],
+                "posters": [{"file_path": "/posterAB12.jpg", "width": 2000, "height": 3000, "vote_count": 3, "iso_639_1": "en"}],
+                "stills": [{"file_path": "/stillAB12.jpg", "width": 1920, "height": 1080, "vote_count": 1, "iso_639_1": None}]}
+    def tvdb_series_artworks(self, tvdb_id):
+        self.calls.append(("TheTVDB", tvdb_id))
+        return [{"id": 5, "type": 2, "image": "https://artworks.thetvdb.com/banners/posters/x.jpg", "thumbnail": "https://artworks.thetvdb.com/banners/posters/x_t.jpg", "width": 680, "height": 1000, "language": "eng"},
+                {"id": 6, "type": 1, "image": "https://artworks.thetvdb.com/banners/graphical/b.jpg", "width": 758, "height": 140, "language": "eng"},
+                {"id": 7, "type": 2, "image": "https://evil.example/x.jpg", "width": 680, "height": 1000}]
+    def tvdb_season(self, tvdb_id, season):
+        self.calls.append(("TheTVDB season", tvdb_id, season))
+        return {"id": 99, "artwork": [{"id": 8, "type": 7, "image": "https://artworks.thetvdb.com/banners/seasons/s1.jpg", "width": 680, "height": 1000, "language": "eng"}],
+                "episodes": [{"id": 700, "number": 1, "name": "Le pilote", "aired": "2021-09-24", "overview": "Premier.", "runtime": 60, "image": "https://artworks.thetvdb.com/banners/episodes/1/700.jpg"},
+                             {"id": 701, "number": 2, "name": "Preparing to Live", "image": "https://artworks.thetvdb.com/banners/episodes/1/701.jpg"}]}
+    def tvdb_series(self, tvdb_id):
+        return {"name": "Fondation", "year": "2021", "firstAired": "2021-09-24", "overview": "Original", "status": {"name": "Continuing"}, "genres": [{"name": "Drama"}],
+                "originalNetwork": {"name": "Apple TV+"}, "remoteIds": [{"sourceName": "IMDB", "id": "tt0804484"}], "contentRatings": [{"country": "usa", "name": "TV-14"}]}
+    def tvdb_translation(self, record, identity):
+        return {"series": {"name": "Foundation", "overview": "English overview."}, "episodes": {"name": "The Emperor's Peace", "overview": "Hari Seldon."}}.get(record, {})
+    def tmdb_details(self, identity, tmdb_hint=None):
+        return {"id": 550, "title": "Fight Club", "original_title": "Fight Club", "release_date": "1999-10-15", "tagline": "Mischief.", "overview": "A ticking bomb.", "runtime": 139,
+                "imdb_id": "tt0137523", "genres": [{"name": "Drama"}], "production_companies": [{"name": "Fox 2000"}], "production_countries": [{"name": "United States of America"}],
+                "credits": {"crew": [{"name": "David Fincher", "job": "Director", "department": "Directing"}, {"name": "Jim Uhls", "job": "Screenplay", "department": "Writing"}]},
+                "release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"certification": "R"}]}]}}
+    def download_fanart(self, url):
+        self.calls.append(("download", url))
+        return jpeg(3840, 2160, url.encode())
+    def radarr_movies(self, media_type="movie"):
+        return self.existing
+    def matches(self, movie):
+        return self.lookup
+
+
+class TestTag(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="tag-unit-", dir=os.environ.get("TMPDIR"))
+        self.base = Path(self.temp.name)
+        self.root, self.tv, self.data = self.base/"Movies", self.base/"TV Shows", self.base/"data"
+        self.root.mkdir()
+        self.tv.mkdir()
+        self.services = FakeServices()
+        self.application = None
+    def tearDown(self):
+        if self.application:
+            self.application.close()
+        self.temp.cleanup()
+    def create_app(self, **kwargs):
+        self.application = app.App(self.root, self.data, self.services, tv_root=kwargs.pop("tv_root", False), **kwargs)
+        return self.application
+    def movie(self, name="Example (2020)", nfo=True):
+        folder = self.root/name
+        folder.mkdir()
+        (folder/"movie.mkv").write_bytes(b"movie-fixture")
+        if nfo:
+            (folder/"movie.nfo").write_text('<movie><title>Example</title><year>2020</year><uniqueid type="tmdb">550</uniqueid></movie>')
+        return folder
+    def series(self, name="Foundation (2021)", nfo=True):
+        folder = self.tv/name
+        folder.mkdir()
+        season = folder/"Season 01"
+        season.mkdir()
+        (season/"S01E01.mkv").write_bytes(b"episode-fixture")
+        if nfo:
+            (folder/"tvshow.nfo").write_text('<tvshow><title>Foundation</title><year>2021</year><uniqueid type="tvdb">366972</uniqueid></tvshow>')
+        return folder
+    def settled(self, service):
+        service.scan(now=100)
+        service.scan(now=161)
+        return service.library()["movies"][0]
+    def test_normalization_preserves_non_latin_titles(self):
+        self.assertEqual(app.normalized("Amélie"),app.normalized("Amelie"))
+        self.assertNotEqual(app.normalized("東京物語"),app.normalized("七人の侍"))
+    def test_nfo_xml_and_trailing_url(self):
+        path = self.base/"file.nfo"
+        path.write_text('junk<movie><title>A &amp; B</title><uniqueid type="tmdb">42</uniqueid></movie>\nhttps://www.imdb.com/title/tt1234567/')
+        self.assertEqual(app.read_nfo(path), {"title": "A & B", "tmdb_id":42, "imdb_id":"tt1234567", "source":"nfo"})
+    def test_nfo_untyped_id_is_not_assumed_tmdb(self):
+        path = self.base/"file.nfo"
+        path.write_text('<movie><id>42</id></movie>')
+        self.assertNotIn("tmdb_id", app.read_nfo(path))
+    def test_nfo_tvdb(self):
+        path = self.series()/"tvshow.nfo"
+        self.assertEqual(app.read_nfo(path, "tv")["tvdb_id"], 366972)
+    def test_folder_identity(self):
+        identity = app.folder_identity("Dune.2021.2160p {tmdb-438631}")
+        self.assertEqual((identity["title"], identity["year"], identity["tmdb_id"]), ("Dune", 2021, 438631))
+    def test_numeric_titles_preserved_when_parsing_release_year(self):
+        for folder, title, year in (("2001 A Space Odyssey (1968)", "2001 A Space Odyssey",1968), ("1917 (2019)","1917",2019), ("1917", "1917",None), ("2001.A.Space.Odyssey.1968.1080p", "2001 A Space Odyssey",1968), ("Blade Runner 2049 (2017)","Blade Runner 2049",2017), ("Blade Runner 2049","Blade Runner 2049",None)):
+            identity = app.folder_identity(folder)
+            self.assertEqual((identity["title"],identity["year"]),(title,year))
+    def test_malformed_candidate_url_does_not_break_worker(self):
+        image = candidate()
+        image["url"] = "https://assets.fanart.tv:invalid/fanart/a.png"
+        self.assertEqual(app.rank_candidates({"hdmovielogo":[image]}), [])
+    def test_unexpected_provider_error_is_retryable(self):
+        self.movie()
+        service = self.create_app()
+        movie = self.settled(service)
+        self.services.failure = ValueError("malformed provider data")
+        self.assertTrue(service.process_one())
+        self.assertEqual(service.get(movie["id"])["status"], "error")
+
+    def test_scan_nested_movies_ignores_symlinks_and_metadata(self):
+        folder = self.movie()
+        (self.root/"@eaDir").mkdir()
+        (self.root/"@eaDir"/"oops.mkv").write_bytes(b"x")
+        (self.root/"Linked").symlink_to(folder, target_is_directory=True)
+        (folder/"Extras").mkdir()
+        (folder/"Extras"/"extra.mkv").write_bytes(b"x")
+        rows, errors = app.scan_movies(self.root)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["tmdb_id"], 550)
+        self.assertEqual(errors, [])
+    def test_root_movies_rejected_instead_of_shared_logo(self):
+        (self.root/"Movie.mp4").write_bytes(b"x")
+        rows, errors = app.scan_movies(self.root)
+        self.assertEqual(rows, [])
+        self.assertTrue(errors)
+    def test_tv_is_series_not_episodes(self):
+        self.series()
+        (self.tv/"Season 02").mkdir()
+        rows, errors = app.scan_tv(self.tv)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["media_type"], "tv")
+        self.assertEqual(rows[0]["tvdb_id"], 366972)
+        self.assertEqual(errors, [])
+    def test_rank_language_hd_area_likes(self):
+        results = app.rank_candidates({"hdmovielogo": [candidate("de", "de", 5000), candidate("neutral", "00", 3000), candidate("small", "en", 500, likes=100), candidate("large", "en", 1000)], "movielogo": [candidate("standard", "en", 2000)]})
+        self.assertEqual([c["id"] for c in results], ["large", "small", "standard", "neutral", "de"])
+        self.assertTrue(results[0]["recommended"])
+        self.assertEqual(sum(c["recommended"] for c in results), 1)
+    def test_tv_rank_uses_tv_logo_fields_only(self):
+        rows = app.rank_candidates({"hdmovielogo":[candidate("wrong")], "hdtvlogo":[candidate("hd")], "clearlogo":[candidate("sd")]}, "tv")
+        self.assertEqual([row["id"] for row in rows], ["hd", "sd"])
+    def test_other_languages_never_auto_selected(self):
+        rows = app.rank_candidates({"hdmovielogo":[candidate("foreign", "fr")]})
+        self.assertFalse(rows[0]["recommended"])
+    def test_unsafe_artwork_urls_rejected(self):
+        image = candidate()
+        image["url"] = "https://evil.example/a.png"
+        self.assertEqual(app.rank_candidates({"hdmovielogo":[image]}), [])
+    def test_png_structure_and_pixels(self):
+        self.assertEqual(app.validate_png(png()), (2,1))
+        for data in (b"not png", png()[:-4], png()+b"junk", png()[:45]+b"BAD"+png()[48:]):
+            with self.assertRaises(app.TagError):
+                app.validate_png(data)
+    def test_install_missing_preserves_existing(self):
+        folder = self.movie()
+        (folder/"clearlogo.png").write_bytes(png(10))
+        changed = app.install_logo(self.root, folder.name, self.data, "abc", png(20))
+        self.assertFalse(changed)
+        self.assertEqual((folder/"clearlogo.png").read_bytes(), png(10))
+    def test_replace_saves_recoverable_backup(self):
+        folder = self.movie()
+        (folder/"clearlogo.png").write_bytes(png(10))
+        app.install_logo(self.root, folder.name, self.data, "abc", png(20), replace=True)
+        self.assertEqual((folder/"clearlogo.png").read_bytes(), png(20))
+        backups = list((self.data/"backups"/"abc").glob("*.png"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), png(10))
+    def test_failed_png_never_replaces_logo(self):
+        folder = self.movie()
+        (folder/"clearlogo.png").write_bytes(png(10))
+        with self.assertRaises(app.TagError):
+            app.install_logo(self.root, folder.name, self.data, "abc", b"damaged", replace=True)
+        self.assertEqual((folder/"clearlogo.png").read_bytes(), png(10))
+    def test_symlink_logo_and_folder_rejected(self):
+        folder = self.movie()
+        outside = self.base/"outside.png"
+        outside.write_bytes(b"preserve me")
+        (folder/"clearlogo.png").symlink_to(outside)
+        with self.assertRaises(app.TagError):
+            app.install_logo(self.root, folder.name, self.data, "abc", png(), replace=True)
+        (self.root/"linked").symlink_to(self.base, target_is_directory=True)
+        with self.assertRaises(app.TagError):
+            app.install_logo(self.root, "linked", self.data, "abc", png())
+        self.assertEqual(outside.read_bytes(), b"preserve me")
+    def test_scan_settling_and_auto_download(self):
+        folder = self.movie()
+        service = self.create_app()
+        service.scan(now=100)
+        self.assertEqual(service.library()["movies"][0]["status"], "waiting")
+        service.scan(now=159)
+        self.assertFalse(service.process_one())
+        service.scan(now=161)
+        self.assertTrue(service.process_one())
+        self.assertEqual(service.library()["counts"], {"total":1,"present":1,"missing":0})
+        self.assertEqual((folder/"clearlogo.png").read_bytes(), png())
+        self.assertEqual(self.services.calls, [(550,"movie")])
+    def test_existing_logo_not_automatically_replaced(self):
+        folder = self.movie()
+        (folder/"clearlogo.png").write_bytes(png(10))
+        service = self.create_app()
+        self.settled(service)
+        self.assertFalse(service.process_one())
+        self.assertEqual((folder/"clearlogo.png").read_bytes(), png(10))
+    def test_nfo_arrives_later_clears_needs_match(self):
+        folder = self.movie(nfo=False)
+        service = self.create_app()
+        movie = self.settled(service)
+        service.process_one()
+        self.assertEqual(service.get(movie["id"])["status"], "needs_match")
+        (folder/"movie.nfo").write_text('<movie><uniqueid type="tmdb">55</uniqueid></movie>')
+        service.scan(now=200)
+        service.scan(now=261)
+        service.process_one()
+        self.assertEqual(self.services.calls[-1], (55,"movie"))
+    def test_exact_matching_is_conservative_and_handles_sonarr_year(self):
+        movie = {"title":"Foundation", "year":2021}
+        right = {"title":"Foundation (2021)","year":2021,"tvdb_id":366972}
+        self.assertEqual(app.select_match(movie,[right]), right)
+        self.assertIsNone(app.select_match(movie,[right,right]))
+        self.assertIsNone(app.select_match(movie,[{**right,"year":1999}]))
+    def test_radarr_path_identity(self):
+        self.movie(nfo=False)
+        service = self.create_app()
+        self.services.existing = [{"path":"/movies/Example (2020)","tmdbId":99}]
+        movie = self.settled(service)
+        self.assertEqual(service.resolve(service.get(movie["id"])), (99,"radarr"))
+    def test_tv_lookup_and_media_specific_ids(self):
+        self.movie()
+        self.series(nfo=False)
+        self.services.lookup = [{"title":"Foundation (2021)","year":2021,"tvdb_id":366972}]
+        service = self.create_app(tv_root=self.tv)
+        self.settled(service)
+        self.assertEqual(service.library()["counts"]["total"], 2)
+        while service.process_one():
+            pass
+        self.assertEqual(set(self.services.calls), {(550,"movie"),(366972,"tv")})
+    def test_manual_override_survives_restart(self):
+        self.movie(nfo=False)
+        service = self.create_app()
+        movie = self.settled(service)
+        service.match(movie["id"], 123)
+        service.close()
+        self.application = None
+        service = self.create_app()
+        self.assertEqual(service.get(movie["id"])["override"], 123)
+    def test_retry_no_art_and_network_delay(self):
+        self.assertEqual(app.retry_delay(1, app.TagError("missing",404)),86400)
+        self.assertEqual(app.retry_delay(1),60)
+        self.assertEqual(app.retry_delay(2),120)
+        self.assertEqual(app.retry_delay(1,app.TagError("busy",429,600)),600)
+        self.movie()
+        service = self.create_app()
+        movie = self.settled(service)
+        self.services.failure = app.TagError("No artwork yet.",404)
+        service.process_one()
+        failed = service.get(movie["id"])
+        self.assertEqual(failed["status"],"no_logo")
+        service.scan(now=failed["next_retry"]-1)
+        self.assertFalse(service.process_one())
+        service.scan(now=failed["next_retry"]+1)
+        self.assertEqual(service.get(movie["id"])["status"],"queued")
+    def test_auto_fetch_disabled_and_filtered_bulk_fetch(self):
+        self.movie()
+        self.series()
+        service = self.create_app(tv_root=self.tv,auto_fetch=False)
+        self.settled(service)
+        self.assertFalse(service.process_one())
+        self.assertEqual(service.fetch_missing("tv"),1)
+        self.assertTrue(service.process_one())
+        self.assertEqual(self.services.calls,[(366972,"tv")])
+    def test_jpeg_dimensions(self):
+        self.assertEqual(app.jpeg_dimensions(jpeg(3840, 2160)), (3840, 2160))
+        for bad in (png(), b"not an image", jpeg()[:-2], jpeg()[:30]):
+            with self.assertRaises(app.TagError):
+                app.jpeg_dimensions(bad)
+        self.assertEqual(app.jpeg_dimensions(jpeg(1280, 720)[:-2], complete=False), (1280, 720))
+
+    def test_fanart_sources_parse_and_reject_unsafe_urls(self):
+        found = app.fanart_tv_backgrounds({"moviebackground": [{"id": "1", "url": "https://assets.fanart.tv/fanart/x.jpg", "width": "1920", "height": "1080"},
+                                                               {"id": "2", "url": "https://evil.example/fanart/x.jpg"}, {"id": "3", "url": "javascript:alert(1)"}],
+                                           "movie4kbackground": [{"id": "4", "url": "https://assets.fanart.tv/fanart/y.jpg"}], "hdmovielogo": [{"id": "5", "url": "https://assets.fanart.tv/fanart/z.png"}]})
+        self.assertEqual([c["id"] for c in found], ["fanarttv-4", "fanarttv-1"])
+        self.assertEqual(found[0]["width"], 3840)
+        self.assertEqual(found[1]["preview"], "https://assets.fanart.tv/preview/x.jpg")
+        tv = app.fanart_tv_backgrounds({"showbackground": [{"id": "9", "url": "https://assets.fanart.tv/fanart/s.jpg"}], "moviebackground": [{"id": "1", "url": "https://assets.fanart.tv/fanart/x.jpg"}]}, "tv")
+        self.assertEqual([c["id"] for c in tv], ["fanarttv-9"])
+        tmdb = app.tmdb_backdrops({"backdrops": [{"file_path": "/good123.jpg", "width": 3840, "height": 2160, "vote_count": 4}, {"file_path": "/../../etc/passwd"}, {"file_path": "https://x/y.jpg"}]})
+        self.assertEqual([c["url"] for c in tmdb], ["https://image.tmdb.org/t/p/original/good123.jpg"])
+        ranked = app.sort_fanart(found + tmdb)
+        self.assertEqual(ranked[-1]["id"], "fanarttv-1")
+        self.assertIsNone(app.image_url("https://image.tmdb.org.evil.example/x.jpg"))
+
+    def test_fanart_options_choose_and_replace_with_backup(self):
+        folder = self.movie()
+        (folder/"fanart.jpg").write_bytes(jpeg(1280, 720, b"old"))
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        item = service.library()["movies"][0]
+        self.assertTrue(item["has_fanart"])
+        self.assertEqual(item["fanart_size"], [1280, 720])
+        options = service.fanart_options(item["id"])
+        self.assertEqual([c["width"] for c in options["candidates"]], [3840, 2560, 1920])
+        self.assertEqual(options["sources"]["TMDB"]["count"], 1)
+        self.assertIn(("TMDB", 550, "movie", 550, None, None), self.services.calls)
+        with self.assertRaises(app.TagError):
+            service.use_fanart(item["id"], "fanarttv-unknown")
+        self.assertEqual(service.use_fanart(item["id"], options["candidates"][0]["id"]), {"width": 3840, "height": 2160})
+        self.assertEqual(app.jpeg_dimensions((folder/"fanart.jpg").read_bytes()), (3840, 2160))
+        backups = list((self.data/"backups"/item["id"]).glob("fanart-*.jpg"))
+        self.assertEqual([b.read_bytes() for b in backups], [jpeg(1280, 720, b"old")])
+        self.assertEqual(service.library()["movies"][0]["fanart_size"], [3840, 2160])
+        self.assertEqual(list(folder.glob(".tag-*")), [])
+
+    def test_missing_tmdb_key_still_lists_fanart_tv(self):
+        self.movie()
+        self.services.tmdb_error = app.TagError("Add a TMDB API key to include TMDB fanart.", 503)
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        options = service.fanart_options(service.library()["movies"][0]["id"])
+        self.assertEqual(len(options["candidates"]), 2)
+        self.assertIn("TMDB API key", options["sources"]["TMDB"]["error"])
+
+    def test_fanart_symlink_rejected(self):
+        folder = self.movie()
+        (self.base/"elsewhere.jpg").write_bytes(jpeg())
+        (folder/"fanart.jpg").symlink_to(self.base/"elsewhere.jpg")
+        with self.assertRaises(app.TagError):
+            app.install_fanart(self.root, folder.name, self.data, "x"*24, jpeg())
+        self.assertEqual((self.base/"elsewhere.jpg").read_bytes(), jpeg())
+
+    def test_http_fanart_upload(self):
+        folder = self.movie()
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        movie_id = service.library()["movies"][0]["id"]
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), app.handler_for(service))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def post(body, headers):
+            client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+            client.request("POST", "/api/movies/"+movie_id+"/fanart-upload", body=body, headers=headers)
+            response = client.getresponse()
+            payload = response.read()
+            client.close()
+            return response.status, payload
+        try:
+            self.assertEqual(post(jpeg(), {"Content-Type": "image/jpeg"})[0], 403)
+            self.assertEqual(post(png(), {"Content-Type": "image/png", "X-Tag-Request": "1"})[0], 415)
+            self.assertEqual(post(png(), {"Content-Type": "image/jpeg", "X-Tag-Request": "1"})[0], 415)
+            self.assertFalse((folder/"fanart.jpg").exists())
+            status, payload = post(jpeg(5120, 2880), {"Content-Type": "image/jpeg", "X-Tag-Request": "1"})
+            self.assertEqual((status, json.loads(payload)["width"]), (200, 5120))
+            self.assertEqual((folder/"fanart.jpg").read_bytes(), jpeg(5120, 2880))
+            client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+            client.request("GET", "/api/movies/"+movie_id+"/fanart")
+            response = client.getresponse()
+            self.assertEqual((response.status, response.getheader("Content-Type"), response.read()), (200, "image/jpeg", jpeg(5120, 2880)))
+            client.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    @unittest.skipUnless(__import__("importlib").util.find_spec("PIL"), "Pillow not installed")
+    def test_fanart_thumbnail_cached_and_rebuilt(self):
+        from PIL import Image
+        import io
+        folder = self.movie()
+        buffer = io.BytesIO(); Image.new("RGB", (3840, 2160), (200, 30, 30)).save(buffer, "JPEG"); (folder/"fanart.jpg").write_bytes(buffer.getvalue())
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        movie = service.get(service.library()["movies"][0]["id"])
+        thumb = service.fanart_thumb(movie)
+        with Image.open(io.BytesIO(thumb)) as image:
+            self.assertEqual(image.size, (360, 203))
+        self.assertTrue(service.thumb_path(movie).exists())
+        self.assertFalse(service.warm_thumbnail())
+        buffer = io.BytesIO(); Image.new("RGB", (1920, 1080), (30, 30, 200)).save(buffer, "JPEG"); (folder/"fanart.jpg").write_bytes(buffer.getvalue())
+        os.utime(folder/"fanart.jpg", ns=(1, 2))
+        service.scan(now=200)
+        self.assertTrue(service.warm_thumbnail())
+        self.assertEqual(len(list((self.data/"thumbs").glob("*.jpg"))), 1)
+        with self.assertRaises(app.TagError):
+            app.make_thumbnail(b"not an image")
+
+    def test_http_mutations_require_protection_and_same_origin(self):
+        self.movie()
+        service = self.create_app(auto_fetch=False)
+        self.settled(service)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1",0),app.handler_for(service))
+        thread = threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        def request(path,headers):
+            client = http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=3)
+            client.request("POST",path,body="{}",headers=headers)
+            response = client.getresponse()
+            response.read()
+            client.close()
+            return response.status
+        try:
+            self.assertEqual(request("/api/scan",{}),403)
+            self.assertEqual(request("/api/scan",{"X-Tag-Request":"1","Origin":"https://evil.example"}),403)
+            self.assertEqual(request("/api/scan",{"X-Tag-Request":"1"}),200)
+            self.assertEqual(request("/api/scan",{"X-Tag-Request":"1","Host":"evil.example"}),403)
+            # Any address works (a NAS on the home network); a host name must be listed in TAG_ALLOWED_HOSTS.
+            self.assertEqual(request("/api/scan",{"X-Tag-Request":"1","Host":"10.0.0.7:8787"}),200)
+            self.assertEqual(request("/api/scan",{"X-Tag-Request":"1","Host":"[::1]:8787"}),200)
+            self.assertEqual(request("/api/scan",{"X-Tag-Request":"1","Host":"tag.home.arpa"}),403)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        with mock.patch.dict(os.environ, {"TAG_ALLOWED_HOSTS": "tag.home.arpa"}):
+            server = http.server.ThreadingHTTPServer(("127.0.0.1",0),app.handler_for(service))
+        thread = threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        try:
+            self.assertEqual(request("/api/scan",{"X-Tag-Request":"1","Host":"tag.home.arpa"}),200)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_identify_without_radarr_or_sonarr(self):
+        with mock.patch.dict(os.environ, {"RADARR_URL": "", "SONARR_URL": "", "RADARR_API_KEY_FILE": "", "SONARR_API_KEY_FILE": ""}):
+            services = app.Services()
+        services.key_files = {}
+        services.key_overrides = {"tmdb": "fake-tmdb-key-123", "tvdb": "fake-tvdb-key-0123456789"}
+        searches = []
+        def tmdb(path, query=None):
+            searches.append((path, dict(query or {})))
+            if query.get("year") == 1999:
+                return {"results": []}  # nothing for that year: Tag searches again without it
+            return {"results": [{"id": 550, "title": "Fight Club", "release_date": "1999-10-15"}, {"id": 1, "title": "Fight Club 2"}]}
+        def tvdb(path):
+            searches.append((path, None))
+            return [{"tvdb_id": "366972", "name": "Foundation", "year": "2021"}, {"id": "series-5", "name": "Foundation Stories", "year": "2010"}]
+        services.tmdb, services.tvdb = tmdb, tvdb
+        self.assertEqual(services.radarr_movies("movie"), [])
+        found = services.matches({"title": "Fight Club", "year": 1999, "media_type": "movie"})
+        self.assertEqual(app.select_match({"title": "Fight Club", "year": 1999}, found)["tmdb_id"], 550)
+        self.assertEqual([q.get("year") for path, q in searches], [1999, None])
+        # Two TMDB titles share a name and year: the clear favourite wins, a near tie still asks.
+        film = app.search_results_tmdb({"results": [{"id": 329865, "title": "Arrival", "release_date": "2016-11-10", "popularity": 41.5},
+                                                    {"id": 472349, "title": "Arrival", "release_date": "2016-03-01", "popularity": 0.6}]})
+        self.assertEqual(app.select_match({"title": "Arrival", "year": 2016}, film)["tmdb_id"], 329865)
+        film[1]["popularity"] = 20.0
+        self.assertIsNone(app.select_match({"title": "Arrival", "year": 2016}, film))
+        shows = services.matches({"title": "Foundation", "year": 2021, "media_type": "tv"})
+        self.assertEqual([m["tvdb_id"] for m in shows], [366972, 5])
+        self.assertIn("type=series", searches[-1][0])
+        services.key_overrides = {}
+        with self.assertRaises(app.TagError) as missing:
+            services.matches({"title": "Up", "year": 2009, "media_type": "movie"})
+        self.assertIn("TMDB API key", str(missing.exception))
+
+
+    # ----- 1.4.0: date added, posters, seasons and episodes, NFOs, settings -----
+    def tv_show(self):
+        folder = self.series()
+        (folder/"tvshow.nfo").write_text('<tvshow><title>Foundation</title><uniqueid type="tvdb">366972</uniqueid><uniqueid type="tmdb">93740</uniqueid></tvshow>')
+        season = folder/"Season 01"
+        (season/"S01E01.mkv").rename(season/"Foundation - S01E01 - Pilot.mkv")
+        (season/"Foundation - S01E01 - Pilot.nfo").write_text("<episodedetails><title>The Emperor&apos;s Peace</title><season>1</season><episode>1</episode><aired>2021-09-24</aired></episodedetails>")
+        (season/"Foundation - S01E01 - Pilot-thumb.jpg").write_bytes(jpeg(640, 360, b"thumb"))
+        (season/"Foundation - S01E02 - Preparing to Live.mkv").write_bytes(b"episode-fixture")
+        (folder/"Specials").mkdir()
+        (folder/"season01-poster.jpg").write_bytes(jpeg(680, 1000, b"s1"))
+        (folder/"season-specials-banner.jpg").write_bytes(jpeg(758, 140, b"sp"))
+        (folder/"poster.jpg").write_bytes(jpeg(1000, 1500, b"poster"))
+        return folder
+
+    def test_date_added_and_title_pictures(self):
+        old, new = self.movie("Old (1999)"), self.movie("New (2024)")
+        os.utime(old/"movie.mkv", (1_000_000_000, 1_000_000_000))
+        os.utime(new/"movie.mkv", (1_700_000_000, 1_700_000_000))
+        (new/"poster.jpg").write_bytes(jpeg(1000, 1500))
+        show = self.tv_show()
+        os.utime(show/"Season 01"/"Foundation - S01E01 - Pilot.mkv", (1_600_000_000, 1_600_000_000))
+        os.utime(show/"Season 01"/"Foundation - S01E02 - Preparing to Live.mkv", (1_750_000_000, 1_750_000_000))
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        items = {m["folder"]: m for m in service.library()["movies"]}
+        self.assertEqual(items["Old (1999)"]["added"], 1_000_000_000)
+        self.assertEqual(items["New (2024)"]["added"], 1_700_000_000)
+        self.assertEqual(items["Foundation (2021)"]["added"], 1_750_000_000)  # latest episode
+        self.assertTrue(items["New (2024)"]["has_poster"])
+        self.assertFalse(items["Old (1999)"]["has_poster"])
+        self.assertFalse(items["Foundation (2021)"]["has_banner"])
+        # Missing artwork: one Season 1 episode has no -thumb.jpg; Season 1 has its poster, empty Specials doesn't count.
+        self.assertEqual((items["Foundation (2021)"]["missing_season_posters"], items["Foundation (2021)"]["missing_thumbs"]), (0, 1))
+        (show/"Season 02").mkdir()
+        (show/"Season 02"/"Foundation - S02E01 - Return.mkv").write_bytes(b"episode-2")
+        (show/"Season 02"/"Foundation - S02E01 - Return-THUMB.jpg").write_bytes(jpeg(640, 360, b"t2"))
+        service.scan(now=200)
+        show_item = next(m for m in service.library()["movies"] if m["folder"] == "Foundation (2021)")
+        self.assertEqual((show_item["missing_season_posters"], show_item["missing_thumbs"]), (1, 1))
+
+    def test_poster_options_save_and_backup(self):
+        folder = self.movie()
+        (folder/"poster.jpg").write_bytes(jpeg(500, 750, b"old"))
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        movie_id = service.library()["movies"][0]["id"]
+        options = service.art_options(movie_id, "poster")
+        # English first (TMDB 2000x3000, then fanart.tv 1000x1426), other languages after
+        self.assertEqual([(c["source"], c["lang"]) for c in options["candidates"]], [("TMDB", "en"), ("fanart.tv", "en"), ("fanart.tv", "fr")])
+        with self.assertRaises(app.TagError):
+            service.art_options(movie_id, "banner")  # banners are for shows
+        result = service.use_art(movie_id, "poster", options["candidates"][0]["id"])
+        self.assertEqual((result["file"], result["width"]), ("poster.jpg", 3840))
+        self.assertEqual([b.read_bytes() for b in (self.data/"backups"/movie_id).glob("poster-*.jpg")], [jpeg(500, 750, b"old")])
+        self.assertTrue(service.library()["movies"][0]["has_poster"])
+        self.assertEqual(service.read_art(service.get(movie_id), "poster"), (folder/"poster.jpg").read_bytes())
+
+    def test_seasons_episodes_and_their_pictures(self):
+        folder = self.tv_show()
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        show_id = service.library()["movies"][0]["id"]
+        seasons = service.seasons(show_id)["seasons"]
+        self.assertEqual([(s["season"], s["label"], s["episodes"], s["has_poster"], s["has_banner"]) for s in seasons],
+                         [(1, "Season 1", 2, True, False), (0, "Specials", 0, False, True)])
+        episodes = service.episodes(show_id, 1)["episodes"]
+        self.assertEqual([(e["episode"], e["title"], e["has_nfo"], e["has_thumb"]) for e in episodes],
+                         [(1, "The Emperor's Peace", True, True), (2, "Preparing to Live", False, False)])
+        # Season art: only that season's fanart.tv images, plus TMDB and TheTVDB
+        options = service.art_options(show_id, "season-poster", season=1)
+        self.assertEqual(sorted(c["id"] for c in options["candidates"]), ["fanarttv-31", "tmdb-posterAB12", "tvdb-8"])
+        self.assertIn(("TMDB", 366972, "tv", 93740, 1, None), self.services.calls)
+        service.use_art(show_id, "season-poster", "fanarttv-31", season=1)
+        self.assertEqual(app.jpeg_dimensions((folder/"season01-poster.jpg").read_bytes()), (3840, 2160))
+        self.assertTrue(list((self.data/"backups"/show_id).glob("season-poster-s1-*.jpg")))
+        self.assertEqual(service.save_art(show_id, "season-poster", jpeg(680, 1000), season=2)["file"], "season02-poster.jpg")
+        self.assertEqual(service.save_art(show_id, "season-banner", jpeg(758, 140), season=0)["file"], "season-specials-banner.jpg")
+        # Episode thumbnail beside the video; the TheTVDB image of the matching episode
+        path = episodes[1]["path"]
+        options = service.art_options(show_id, "thumb", episode=path)
+        self.assertEqual(sorted(c["id"] for c in options["candidates"]), ["tmdb-stillAB12", "tvdb-episode-701"])
+        self.assertIn(("TMDB", 366972, "tv", 93740, 1, 2), self.services.calls)
+        service.use_art(show_id, "thumb", "tmdb-stillAB12", episode=path)
+        self.assertTrue((folder/"Season 01"/"Foundation - S01E02 - Preparing to Live-thumb.jpg").is_file())
+        for bad in ("../Inception (2010)/movie.mkv", "/etc/passwd.mkv", "Season 01/missing.mkv", "Season 01/Foundation - S01E01 - Pilot.nfo"):
+            with self.assertRaises(app.TagError):
+                service.art_target(service.get(show_id), "thumb", episode=bad)
+        with self.assertRaises(app.TagError):
+            service.art_target(service.get(show_id), "season-poster", season="../1")
+
+    def test_nfo_edit_keeps_other_content_and_creates_missing(self):
+        folder = self.movie()
+        (folder/"movie.nfo").write_text('<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n<movie>\n  <title>Example</title>\n  <!-- by Radarr -->\n  <genre>Drama</genre>\n  <genre>Comedy</genre>\n  <actor><name>Someone</name><role>Lead</role></actor>\n  <uniqueid type="tmdb" default="true">550</uniqueid>\n  <fileinfo><streamdetails><video><codec>hevc</codec></video></streamdetails></fileinfo>\n</movie>\nhttps://www.themoviedb.org/movie/550\n')
+        original = (folder/"movie.nfo").read_bytes()
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        movie_id = service.library()["movies"][0]["id"]
+        info = service.nfo(movie_id, "title")
+        self.assertEqual((info["file"], info["exists"], info["fields"]["genre[]"], info["fields"]["uniqueid:tmdb"]), ("movie.nfo", True, ["Drama", "Comedy"], "550"))
+        with self.assertRaises(app.TagError):
+            service.save_nfo(movie_id, "title", {"fields": {"year": "nineteen"}})
+        with self.assertRaises(app.TagError):
+            service.save_nfo(movie_id, "title", {"fields": {"actor": "x"}})
+        service.save_nfo(movie_id, "title", {"fields": {"title": "Fight Club", "genre[]": ["Thriller"], "plot": "Rules & more <rules>", "uniqueid:imdb": "tt0137523", "tagline": ""}})
+        text = (folder/"movie.nfo").read_text()
+        for kept in ("<name>Someone</name>", "<codec>hevc</codec>", "<!-- by Radarr -->", "https://www.themoviedb.org/movie/550", '<uniqueid type="tmdb" default="true">550</uniqueid>'):
+            self.assertIn(kept, text)
+        self.assertEqual(app.nfo_fields(text, "movie")["genre[]"], ["Thriller"])
+        self.assertIn("Rules &amp; more &lt;rules&gt;", text)
+        self.assertIn('<uniqueid type="imdb">tt0137523</uniqueid>', text)
+        self.assertEqual([b.read_bytes() for b in (self.data/"backups"/movie_id).glob("nfo-title-*.nfo")], [original])
+        # Raw XML must still be the right kind of NFO
+        for bad in ("<tvshow><title>x</title></tvshow>", '<!DOCTYPE x [<!ENTITY a "b">]><movie/>', "<movie><title>x</movie>"):
+            with self.assertRaises(app.TagError):
+                service.save_nfo(movie_id, "title", {"xml": bad})
+        service.save_nfo(movie_id, "title", {"xml": "<movie><title>Raw</title></movie>"})
+        self.assertEqual((folder/"movie.nfo").read_text(), "<movie><title>Raw</title></movie>")
+
+    def test_nfo_for_shows_seasons_and_episodes_and_online_fill(self):
+        folder = self.tv_show()
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        show_id = service.library()["movies"][0]["id"]
+        episode = "Season 01/Foundation - S01E02 - Preparing to Live.mkv"
+        missing = service.nfo(show_id, "episode", episode=episode)
+        self.assertEqual((missing["exists"], missing["file"], missing["root"]), (False, "Foundation - S01E02 - Preparing to Live.nfo", "episodedetails"))
+        service.save_nfo(show_id, "episode", {"fields": {"title": "Preparing to Live", "season": "1", "episode": "2", "aired": "2021-09-24"}}, episode=episode)
+        created = (folder/"Season 01"/"Foundation - S01E02 - Preparing to Live.nfo").read_text()
+        self.assertTrue(created.startswith('<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n<episodedetails>'))
+        self.assertEqual(app.nfo_fields(created, "episodedetails")["title"], "Preparing to Live")
+        service.save_nfo(show_id, "season", {"fields": {"title": "Season 1", "seasonnumber": "1"}}, season=1)
+        self.assertIn("<seasonnumber>1</seasonnumber>", (folder/"Season 01"/"season.nfo").read_text())
+        self.assertTrue(service.seasons(show_id)["seasons"][0]["has_nfo"])
+        with self.assertRaises(app.TagError):
+            service.nfo(show_id, "season", season=4)  # no folder for season 4
+        filled = service.nfo_lookup(show_id, "title")["fields"]
+        self.assertEqual((filled["title"], filled["plot"], filled["studio[]"], filled["uniqueid:imdb"], filled["mpaa"]), ("Foundation", "English overview.", ["Apple TV+"], "tt0804484", "TV-14"))
+        filled = service.nfo_lookup(show_id, "episode", episode="Season 01/Foundation - S01E01 - Pilot.mkv")["fields"]
+        self.assertEqual((filled["title"], filled["plot"], filled["episode"], filled["uniqueid:tvdb"]), ("The Emperor's Peace", "Hari Seldon.", "1", "700"))
+        self.assertEqual(service.nfo_lookup(show_id, "season", season=1)["fields"]["premiered"], "2021-09-24")
+
+    def test_movie_nfo_choice_and_tmdb_fill(self):
+        folder = self.movie()
+        (folder/"movie.mkv").rename(folder/"Example (2020).mkv")
+        (folder/"Example (2020).nfo").write_text("<movie><title>Other</title></movie>")
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        movie_id = service.library()["movies"][0]["id"]
+        self.assertEqual(service.nfo(movie_id, "title")["files"], ["movie.nfo", "Example (2020).nfo"])
+        self.assertEqual(service.nfo(movie_id, "title", file="Example (2020).nfo")["fields"]["title"], "Other")
+        self.assertEqual(service.nfo(movie_id, "title", file="../escape.nfo")["file"], "movie.nfo")
+        fields = service.nfo_lookup(movie_id, "title")["fields"]
+        self.assertEqual((fields["title"], fields["director[]"], fields["credits[]"], fields["mpaa"], fields["year"]), ("Fight Club", ["David Fincher"], ["Jim Uhls"], "R", "1999"))
+
+    def test_settings_folders_interval_and_keys(self):
+        fake_key = "fake-tvdb-key-0123456789"
+        self.movie()
+        extra = self.base/"Kids Movies"
+        (extra/"Up (2009)").mkdir(parents=True)
+        (extra/"Up (2009)"/"up.mkv").write_bytes(b"x")
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        original_ids = {m["id"] for m in service.library()["movies"]}
+        self.assertEqual(service.folders()["path"], str(self.base))
+        self.assertIn("Kids Movies", [f["name"] for f in service.folders()["folders"]])
+        for bad in ([{"path": "/etc", "type": "movie"}], [{"path": str(self.root), "type": "movie"}, {"path": str(self.root/"Example (2020)"), "type": "tv"}],
+                    [{"path": str(self.root), "type": "music"}], []):
+            with self.assertRaises(app.TagError):
+                service.save_settings({"libraries": bad})
+        with self.assertRaises(app.TagError):
+            service.save_settings({"scan_seconds": 5})
+        with self.assertRaises(app.TagError):
+            service.save_settings({"keys": {"tvdb": "has spaces in it"}})
+        public = service.save_settings({"libraries": [{"path": str(self.root), "type": "movie"}, {"path": str(extra), "type": "movie"}], "scan_seconds": 900,
+                                        "keys": {"tvdb": fake_key}})
+        self.assertEqual((public["scan_seconds"], service.interval), (900, 900))
+        self.assertEqual(public["keys"]["tvdb"], {"saved": True, "file": False})
+        self.assertNotIn(fake_key, json.dumps(public))
+        self.assertEqual(os.stat(self.data/"settings.json").st_mode & 0o777, 0o600)
+        service.scan(now=200)
+        movies = service.library()["movies"]
+        self.assertEqual(sorted(m["folder"] for m in movies), ["Example (2020)", "Up (2009)"])
+        self.assertTrue(original_ids <= {m["id"] for m in movies})  # the first library keeps its IDs
+        # A restart reads the saved settings
+        service.close()
+        self.application = again = app.App(self.root, self.data, app.Services(), tv_root=self.tv, auto_fetch=False)
+        self.assertEqual(again.services.tvdb_key, fake_key)
+        self.assertEqual(len(again.libraries()), 2)
+        again.save_settings({"keys": {"tvdb": None}, "libraries": [{"path": str(self.root), "type": "movie"}]})
+        self.assertEqual(again.services.tvdb_key, "")
+        again.scan(now=300)
+        self.assertEqual([m["folder"] for m in again.library()["movies"]], ["Example (2020)"])
+
+    def test_header_lights_per_library_type(self):
+        self.movie()
+        self.tv.mkdir(parents=True, exist_ok=True)
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        health = lambda: service.library()["monitor"]["health"]
+        self.assertEqual({k: v["state"] for k, v in health().items()}, {"movie": "checking", "tv": "checking"})
+        service.scan(now=100)
+        self.assertEqual({k: v["state"] for k, v in health().items()}, {"movie": "ok", "tv": "ok"})
+        # A watched folder that disappears turns only its own light red, and its titles stay listed.
+        moved = self.base/"tv-away"
+        self.tv.rename(moved)
+        service.scan(now=200)
+        self.assertEqual((health()["movie"]["state"], health()["tv"]["state"]), ("ok", "error"))
+        self.assertIn(str(self.tv), health()["tv"]["message"])
+        moved.rename(self.tv)
+        service.scan(now=300)
+        self.assertEqual(health()["tv"]["state"], "ok")
+        # No folder set as TV Shows is red too.
+        service.save_settings({"libraries": [{"path": str(self.root), "type": "movie"}]})
+        service.scan(now=400)
+        self.assertEqual((health()["movie"]["state"], health()["tv"]["state"]), ("ok", "error"))
+        self.assertIn("Settings", health()["tv"]["message"])
+
+    def test_fill_in_missing_items_without_replacing_anything(self):
+        movie = self.movie(nfo=False)
+        (movie/"poster.jpg").write_bytes(jpeg(1000, 1500, b"the owner's own poster"))
+        show = self.series(nfo=False)
+        self.services.existing = [{"path": "/movies/Example (2020)", "tmdbId": 550}, {"path": "/tv/Foundation (2021)", "tvdbId": 366972}]
+        service = self.create_app(auto_fetch=True, tv_root=self.tv)
+        service.scan(now=100)
+        self.assertFalse(service.fill_one(now=120))  # still settling
+        self.assertTrue(service.fill_one(now=1000))
+        self.assertTrue(service.fill_one(now=1000))
+        self.assertEqual((movie/"poster.jpg").read_bytes(), jpeg(1000, 1500, b"the owner's own poster"))  # never replaced
+        self.assertTrue((movie/"fanart.jpg").is_file())
+        nfo = (movie/"movie.nfo").read_text()
+        self.assertIn("<title>Fight Club</title>", nfo)
+        self.assertIn('<uniqueid type="tmdb" default="true">550</uniqueid>', nfo)
+        for name in ("tvshow.nfo", "poster.jpg", "fanart.jpg", "banner.jpg", "season01-poster.jpg", "season01-banner.jpg",
+                     "Season 01/S01E01.nfo", "Season 01/S01E01-thumb.jpg"):
+            self.assertTrue((show/name).is_file(), name)
+        self.assertIn("<title>The Emperor's Peace</title>", (show/"Season 01"/"S01E01.nfo").read_text().replace("&apos;", "'"))
+        self.assertIn("<title>Foundation</title>", (show/"tvshow.nfo").read_text())
+        service.scan(now=1100)
+        items = {m["folder"]: m for m in service.library()["movies"]}
+        self.assertTrue(all(not service.fill_needed(service.get(m["id"])) for m in items.values()))
+        self.assertFalse(service.fill_one(now=99999))
+        # A new episode is filled in at once (after settling); one TheTVDB doesn't know yet waits until tomorrow.
+        (show/"Season 01"/"S01E02.mkv").write_bytes(b"e2")
+        (show/"Season 01"/"S01E03.mkv").write_bytes(b"e3")
+        service.scan(now=2000)
+        self.assertTrue(service.fill_one(now=3000))
+        self.assertTrue((show/"Season 01"/"S01E02.nfo").is_file())
+        self.assertTrue((show/"Season 01"/"S01E03-thumb.jpg").is_file())
+        self.assertFalse((show/"Season 01"/"S01E03.nfo").exists())
+        current = service.get(items["Foundation (2021)"]["id"])
+        self.assertIn("Not available yet: S01E03 NFO", current["fill_message"])
+        self.assertGreater(current["fill_next"], time.time() + 23 * 3600)
+        self.assertFalse(service.fill_one(now=3000))
+        # Still unavailable: daily for a week, then weekly, then monthly. Fill in now checks at once but keeps the pace.
+        show_id = items["Foundation (2021)"]["id"]
+        for check in range(2, 13):
+            service.fill_now("tv")
+            self.assertTrue(service.fill_one(now=3000 + check))
+            current = service.get(show_id)
+            days = (current["fill_next"] - time.time()) / 86400
+            expected = (1, "tomorrow") if check <= 7 else (7, "in a week") if check <= 11 else (30, "in a month")
+            self.assertEqual((current["fill_misses"], round(days), current["fill_message"].endswith("Tag checks again " + expected[1] + ".")),
+                             (check, expected[0], True))
+        # A new episode starts over at daily.
+        (show/"Season 01"/"S01E04.mkv").write_bytes(b"e4")
+        service.scan(now=5000)
+        self.assertEqual(service.get(show_id)["fill_misses"], 0)
+        # Fill in now skips the wait; the switch in Settings turns it all off.
+        self.assertEqual(service.fill_now("tv")["titles"], 1)
+        service.save_settings({"auto_fill": False})
+        self.assertFalse(service.public_settings()["auto_fill"])
+        self.assertFalse(service.fill_one(now=4000))
+        with self.assertRaises(app.TagError):
+            service.save_settings({"auto_fill": "yes"})
+
+    def test_http_settings_seasons_and_nfo_routes(self):
+        self.tv_show()
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.save_settings({"keys": {"tmdb": "fake-tmdb-key-123"}})
+        service.scan(now=100)
+        show_id = service.library()["movies"][0]["id"]
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), app.handler_for(service))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        def call(method, path, body=None, headers=None):
+            client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+            client.request(method, path, body=json.dumps(body) if body is not None else None, headers={"X-Tag-Request": "1", **(headers or {})})
+            response = client.getresponse()
+            payload = response.read()
+            client.close()
+            return response.status, payload
+        try:
+            status, payload = call("GET", "/api/settings")
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"fake-tmdb-key", payload)
+            status, payload = call("GET", "/api/movies/" + show_id + "/seasons")
+            self.assertEqual((status, json.loads(payload)["seasons"][0]["season"]), (200, 1))
+            status, payload = call("GET", "/api/movies/" + show_id + "/art?kind=season-poster&season=1")
+            self.assertEqual((status, payload), (200, jpeg(680, 1000, b"s1")))
+            status, payload = call("GET", "/api/movies/" + show_id + "/episodes?season=1")
+            path = json.loads(payload)["episodes"][0]["path"]
+            status, payload = call("GET", "/api/movies/" + show_id + "/art?kind=thumb&episode=" + urllib.parse.quote(path))
+            self.assertEqual((status, payload), (200, jpeg(640, 360, b"thumb")))
+            status, payload = call("POST", "/api/movies/" + show_id + "/nfo", {"level": "title", "fields": {"plot": "x" * 9000}})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(payload)["fields"]["plot"], "x" * 9000)
+            status, _ = call("POST", "/api/movies/" + show_id + "/nfo", {"level": "title", "fields": {"plot": "x"}}, {"Origin": "https://evil.example"})
+            self.assertEqual(status, 403)
+            status, payload = call("POST", "/api/movies/" + show_id + "/art-upload?kind=season-poster&season=3", None, {"Content-Type": "image/jpeg"})
+            self.assertEqual(status, 413)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

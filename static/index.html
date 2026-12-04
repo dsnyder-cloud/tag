@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b1116">
+  <meta name="description" content="Metadata, quietly taken care of. Your personal movie and TV artwork library.">
+  <title>Tag · Clear logos, artwork &amp; NFOs</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="app-header">
+      <a class="brand" href="/" aria-label="Tag home"><img src="/static/icon.svg" width="48" height="48" alt=""><span>Tag<span class="brand-sub">A little metadata magic.</span></span></a>
+      <div class="header-end"><nav class="media-tabs" aria-label="Library type"><button type="button" data-media="movie" class="media-tab active" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>Movies<span class="light" data-light="movie" role="img" aria-label="Checking"></span></button><button type="button" data-media="tv" class="media-tab" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M8 21h8M12 18v3"/></svg>TV Shows<span class="light" data-light="tv" role="img" aria-label="Checking"></span></button></nav><button type="button" id="open-settings" class="icon-button settings-button" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg></button></div>
+    </header>
+    <section class="intro" aria-labelledby="page-title">
+      <div><p class="eyebrow" id="library-eyebrow">YOUR MOVIE LIBRARY</p><h1 id="page-title">Every movie, complete.</h1><p class="intro-copy">Metadata, quietly taken care of.</p></div>
+      <button id="scan" class="button secondary" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 6.1A8.3 8.3 0 0 1 20 12M4 12a8.3 8.3 0 0 0 13.9 5.9"/></svg><span>Rescan folders</span></button>
+    </section>
+    <div id="error-banner" class="notice error" role="alert" hidden></div>
+    <section class="stats" aria-label="Library overview">
+      <div class="stat"><span id="count-total">—</span><span id="total-label">Movies in your library</span></div>
+      <div class="stat"><span id="count-present" class="mint">—</span><span>Complete</span></div>
+      <div class="stat"><span id="count-missing">—</span><span>Missing items</span></div>
+      <div class="stat-action"><button id="fetch-missing" class="button primary" type="button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3Z"/></svg><span>Fill in missing items</span></button><span>Tag does this by itself as titles arrive.</span><button id="upgrade-fanart" class="button secondary" type="button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg><span id="upgrade-label">Upgrade movie fanart</span></button></div>
+    </section>
+    <section class="library" aria-label="Media library">
+      <div class="library-toolbar">
+        <div class="filter-group" role="group" aria-label="Filter titles"><button type="button" class="filter active" data-filter="all" aria-pressed="true"><span id="filter-all-label">All movies</span> <span id="filter-all-count"></span></button><button type="button" class="filter" data-filter="missing" aria-pressed="false">Missing items <span id="filter-missing-count"></span></button></div>
+        <div class="filter-group sort-group" role="group" aria-label="Sort titles"><button type="button" class="filter active" data-sort="title" aria-pressed="true">A–Z</button><button type="button" class="filter" data-sort="added" aria-pressed="false">Date added</button></div>
+        <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><input id="search" type="search" placeholder="Find a movie…" aria-label="Find a title" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>
+      </div>
+      <div class="table-wrap"><table><thead><tr><th class="logo-heading">CLEAR LOGO</th><th class="poster-heading">POSTER</th><th class="fanart-heading">FANART</th><th id="title-heading">MOVIE</th><th class="actions-heading"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="movie-list"></tbody></table></div>
+      <div id="empty" class="empty"><div class="empty-icon" aria-hidden="true"><img src="/static/icon.svg" alt="" width="46" height="46"></div><h2 id="empty-title">Opening your movie library</h2><p id="empty-description">Checking your folders on the NAS.</p></div>
+      <div class="library-bottom"><span id="visible-count">Loading movies…</span><span id="scan-time">Updates automatically</span></div>
+    </section>
+    <footer><span><img src="/static/icon.svg" width="18" height="18" alt="">Tag <span id="version"></span></span><span>Artwork from <a href="https://fanart.tv" target="_blank" rel="noreferrer">fanart.tv</a>, <a href="https://www.themoviedb.org" target="_blank" rel="noreferrer">TMDB</a> and <a href="https://thetvdb.com" target="_blank" rel="noreferrer">TheTVDB</a> <span class="footer-divider">·</span> Made for your collection</span></footer>
+    <p class="footer-note">This product uses the TMDB API but is not endorsed or certified by TMDB. Metadata and artwork also from TheTVDB (please consider supporting them) and fanart.tv. Tag is not affiliated with any of them.</p>
+  </main>
+  <dialog id="picker" aria-labelledby="dialog-title" aria-describedby="dialog-description">
+    <div class="dialog-header"><div><p class="eyebrow" id="dialog-eyebrow">CLEAR LOGO</p><h2 id="dialog-title">Choose a logo</h2></div><button type="button" id="dialog-close" class="icon-button" aria-label="Close dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <p id="dialog-description" class="dialog-description"></p>
+    <div id="dialog-error" class="notice error" role="alert" hidden></div>
+    <div id="dialog-content"></div>
+  </dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

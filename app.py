@@ -1,0 +1,2454 @@
+#!/usr/bin/env python3
+"""Tag: a small, private movie-logo service for Synology. Python 3.11+."""
+from __future__ import annotations
+
+import contextlib
+import io
+import hashlib
+import html
+import http.server
+import ipaddress
+import json
+import logging
+import mimetypes
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import stat
+import struct
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+import zlib
+
+VERSION = "1.6.0"
+VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+MAX_FANART_BYTES = 40 * 1024 * 1024
+MAX_NFO_BYTES = 2 * 1024 * 1024
+FANART_NAME = "fanart.jpg"
+FANART_HOSTS = {"assets.fanart.tv", "image.tmdb.org", "artworks.thetvdb.com"}
+THUMB_SIZE = (360, 203)
+KEY_NAMES = ("fanart", "tmdb", "tvdb")
+# Every picture Tag can change. level: title (movie or show folder), season (files in the show folder,
+# Kodi/Sonarr names), episode (<video>-thumb.jpg beside the episode). Sources list the provider image kinds.
+ART_KINDS = {
+    "poster": {"label": "Poster", "level": "title", "file": "poster.jpg", "thumb": (240, 360), "default": (1000, 1426),
+               "fanart": {"movie": ("movieposter",), "tv": ("tvposter",)}, "tmdb": "posters", "tvdb": (2,)},
+    "fanart": {"label": "Fanart", "level": "title", "file": FANART_NAME, "thumb": THUMB_SIZE, "default": (1920, 1080),
+               "fanart": {"movie": ("movie4kbackground", "moviebackground"), "tv": ("show4kbackground", "showbackground")}, "tmdb": "backdrops", "tvdb": (3,)},
+    "banner": {"label": "Banner", "level": "title", "file": "banner.jpg", "thumb": (379, 70), "default": (1000, 185), "tv_only": True,
+               "fanart": {"tv": ("tvbanner",)}, "tmdb": None, "tvdb": (1,)},
+    "season-poster": {"label": "Season poster", "level": "season", "suffix": "poster", "thumb": (240, 360), "default": (1000, 1426),
+                      "fanart": {"tv": ("seasonposter",)}, "tmdb": "posters", "tvdb": (7,)},
+    "season-banner": {"label": "Season banner", "level": "season", "suffix": "banner", "thumb": (379, 70), "default": (1000, 185),
+                      "fanart": {"tv": ("seasonbanner",)}, "tmdb": None, "tvdb": (6,)},
+    "thumb": {"label": "Episode thumbnail", "level": "episode", "thumb": (320, 180), "default": (0, 0),
+              "fanart": {}, "tmdb": "stills", "tvdb": ()},
+}
+TMDB_PREVIEW = {"posters": "w342", "backdrops": "w780", "stills": "w300"}
+# Kodi NFO fields Tag edits. Everything else in an NFO (actors, file info, ratings…) is kept as it is.
+NFO_FIELDS = {
+    "movie": ["title", "originaltitle", "sorttitle", "year", "premiered", "tagline", "plot", "runtime", "mpaa",
+              "genre[]", "studio[]", "country[]", "director[]", "credits[]", "tag[]", "uniqueid:tmdb", "uniqueid:imdb"],
+    "tvshow": ["title", "originaltitle", "sorttitle", "year", "premiered", "plot", "mpaa", "status",
+               "genre[]", "studio[]", "tag[]", "uniqueid:tvdb", "uniqueid:tmdb", "uniqueid:imdb"],
+    "season": ["title", "seasonnumber", "premiered", "plot"],
+    "episodedetails": ["title", "season", "episode", "aired", "plot", "runtime", "director[]", "credits[]",
+                       "uniqueid:tvdb", "uniqueid:tmdb", "uniqueid:imdb"],
+}
+NFO_CHECKS = {"year": r"(?:19|20)\d{2}", "premiered": r"\d{4}-\d{2}-\d{2}", "aired": r"\d{4}-\d{2}-\d{2}", "runtime": r"\d{1,4}",
+              "season": r"\d{1,4}", "episode": r"\d{1,5}", "seasonnumber": r"\d{1,4}", "uniqueid:tmdb": r"\d{1,10}",
+              "uniqueid:tvdb": r"\d{1,10}", "uniqueid:imdb": r"tt\d{5,12}"}
+LOG = logging.getLogger("tag")
+
+
+class TagError(Exception):
+    def __init__(self, message, status=400, retry_after=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def normalized(value):
+    value = re.sub(r"\s*[\[(](?:19|20)\d{2}[\])]\s*$", "", str(value))
+    value = unicodedata.normalize("NFKD", value).casefold()
+    value = "".join(character for character in value if not unicodedata.combining(character))
+    return " ".join("".join(character if character.isalnum() else " " for character in value).split())
+
+
+def folder_identity(name):
+    result = {"title": name, "year": None, "tmdb_id": None, "imdb_id": None, "source": "folder"}
+    imdb = re.search(r"(?i)\b(tt\d{5,12})\b", name)
+    tmdb = re.search(r"(?i)(?:tmdb|themoviedb)[- =_:]*(\d+)", name)
+    if imdb:
+        result["imdb_id"] = imdb.group(1).lower()
+    if tmdb:
+        result["tmdb_id"] = int(tmdb.group(1))
+    cleaned = re.sub(r"(?i)[\[{](?:imdb|tmdb|tvdb|themoviedb)[^\]}]*[\]}]", "", name)
+    # A title may itself begin with a year (1917, 2001: A Space Odyssey).
+    # Prefer an explicit release-year suffix, then the last plausible loose year.
+    current_year = time.gmtime().tm_year
+    explicit = [m for m in re.finditer(r"[\[(]((?:19|20)\d{2})[\])]", cleaned)
+                if int(m.group(1)) <= current_year + 1 and cleaned[:m.start()].strip(" ._-([{ ")]
+    loose = [m for m in re.finditer(r"(?<![A-Za-z0-9])((?:19|20)\d{2})(?![A-Za-z0-9])", cleaned)
+             if int(m.group(1)) <= current_year + 1 and cleaned[:m.start()].strip(" ._-([{ ")]
+    year = explicit[-1] if explicit else loose[-1] if loose else None
+    if year:
+        result["year"] = int(year.group(1))
+        cleaned = cleaned[:year.start()]
+    cleaned = re.sub(r"[._]+", " ", cleaned).strip(" -([{")
+    result["title"] = cleaned or name
+    return result
+
+
+def read_nfo(path, media_type="movie"):
+    if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
+        return {}
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    result = {}
+    root_tag = "tvshow" if media_type == "tv" else "movie"
+    match = re.search(r"<" + root_tag + r"(?:\s[^>]*)?>.*?</" + root_tag + r"\s*>", text, re.S | re.I)
+    if match and not re.search(r"<!DOCTYPE|<!ENTITY", text, re.I):
+        try:
+            root = ET.fromstring(match.group())
+            for tag in ("title", "originaltitle"):
+                title = root.findtext(tag)
+                if title and not result.get("title"):
+                    result["title"] = title.strip()
+            year = root.findtext("year") or root.findtext("premiered", "")[:4]
+            if year and re.fullmatch(r"(?:19|20)\d{2}", year.strip()):
+                result["year"] = int(year.strip())
+            for el in root.findall("uniqueid"):
+                value = (el.text or "").strip()
+                kind = el.attrib.get("type", "").lower()
+                if kind == "tvdb" and value.isdigit() and int(value) > 0:
+                    result["tvdb_id"] = int(value)
+                if kind in {"tmdb", "themoviedb"} and value.isdigit() and int(value) > 0:
+                    result["tmdb_id"] = int(value)
+                if kind == "imdb" and re.fullmatch(r"tt\d{5,12}", value):
+                    result["imdb_id"] = value
+            for tag in ("tvdbid", "tvdb"):
+                value = (root.findtext(tag) or "").strip()
+                if value.isdigit() and int(value) > 0:
+                    result.setdefault("tvdb_id", int(value))
+            for tag in ("tmdbid", "tmdb"):
+                value = (root.findtext(tag) or "").strip()
+                if value.isdigit() and int(value) > 0:
+                    result.setdefault("tmdb_id", int(value))
+            for tag in ("imdbid", "imdb", "id"):
+                value = (root.findtext(tag) or "").strip()
+                if re.fullmatch(r"tt\d{5,12}", value):
+                    result.setdefault("imdb_id", value)
+        except ET.ParseError:
+            pass
+    imdb = re.search(r"imdb\.com/title/(tt\d{5,12})", text, re.I)
+    tmdb = re.search(r"themoviedb\.org/movie/(\d+)", text, re.I)
+    if imdb:
+        result.setdefault("imdb_id", imdb.group(1).lower())
+    if tmdb:
+        result.setdefault("tmdb_id", int(tmdb.group(1)))
+    tvdb = re.search(r"thetvdb\.com/(?:\?tab=series&|\?)(?:[^\s]*?&)?id=(\d+)|thetvdb\.com/\?id=(\d+)|thetvdb\.com/dereferrer/series/(\d+)", text, re.I)
+    if tvdb:
+        result.setdefault("tvdb_id", int(next(group for group in tvdb.groups() if group)))
+    if result.get("tvdb_id") or result.get("tmdb_id") or result.get("imdb_id"):
+        result["source"] = "nfo"
+    return result
+
+
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def nfo_document(text, tag):
+    """(text before, wrapper element holding every <tag> element, text after). Comments are kept."""
+    if re.search(r"<!DOCTYPE|<!ENTITY", text, re.I):
+        raise TagError("NFO files with DOCTYPE or ENTITY declarations can't be edited here.", 400)
+    start = re.search(r"<" + tag + r"(?=[\s>/])", text)
+    ends = list(re.finditer(r"</" + tag + r"\s*>", text))
+    if not start or not ends or ends[-1].end() <= start.start():
+        raise TagError("The NFO has no <" + tag + "> element.", 400)
+    region = text[start.start():ends[-1].end()]
+    try:
+        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+        parser.feed("<tag-nfo>" + region + "</tag-nfo>")
+        wrapper = parser.close()
+    except ET.ParseError as exc:
+        raise TagError("The NFO is not valid XML (" + str(exc) + ").", 400)
+    if wrapper.find(tag) is None:
+        raise TagError("The NFO has no <" + tag + "> element.", 400)
+    return text[:start.start()], wrapper, text[ends[-1].end():]
+
+
+def nfo_fields(text, tag):
+    element = nfo_document(text, tag)[1].find(tag)
+    fields = {}
+    for name in NFO_FIELDS[tag]:
+        if name.endswith("[]"):
+            fields[name] = [item.text.strip() for item in element.findall(name[:-2]) if item.text and item.text.strip()]
+        elif name.startswith("uniqueid:"):
+            match = next((u for u in element.findall("uniqueid") if (u.get("type") or "").lower() == name[9:] and (u.text or "").strip()), None)
+            fields[name] = match.text.strip() if match is not None else ""
+        else:
+            fields[name] = (element.findtext(name) or "").strip()
+    return fields
+
+
+def update_nfo(text, tag, fields):
+    """Change only the given fields of the first <tag> element; keep everything else in the file."""
+    if text is None or not text.strip():
+        text = '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n<' + tag + '>\n</' + tag + '>\n'
+    before, wrapper, after = nfo_document(text, tag)
+    element = wrapper.find(tag)
+    def clean(value, limit):
+        if value is None:
+            return ""
+        if not isinstance(value, (str, int)) or isinstance(value, bool):
+            raise TagError("Field values must be text.")
+        value = CONTROL_CHARACTERS.sub("", str(value)).strip()
+        if len(value) > limit:
+            raise TagError("A field is too long.")
+        return value
+    for name, value in fields.items():
+        if name not in NFO_FIELDS[tag]:
+            raise TagError("Unknown NFO field: " + str(name))
+        if name.endswith("[]"):
+            values = value if isinstance(value, list) else str(value or "").split(",")
+            values = [clean(v, 300) for v in values][:100]
+            values = [v for v in dict.fromkeys(values) if v]
+            old = element.findall(name[:-2])
+            position = list(element).index(old[0]) if old else len(element)
+            for item in old:
+                element.remove(item)
+            for offset, item in enumerate(values):
+                new = ET.Element(name[:-2])
+                new.text = item
+                element.insert(position + offset, new)
+            continue
+        value = clean(value, 20000 if name == "plot" else 500)
+        if value and name in NFO_CHECKS and not re.fullmatch(NFO_CHECKS[name], value):
+            raise TagError({"year": "Year must be four digits.", "premiered": "Dates are written 2024-05-31.", "aired": "Dates are written 2024-05-31.",
+                            "uniqueid:imdb": "IMDb IDs look like tt0137523."}.get(name, name.replace("uniqueid:", "").upper() + " must be a number."))
+        if name.startswith("uniqueid:"):
+            kind = name[9:]
+            matches = [u for u in element.findall("uniqueid") if (u.get("type") or "").lower() == kind]
+            if value and matches:
+                matches[0].text = value
+                matches = matches[1:]
+            elif value:
+                new = ET.Element("uniqueid", {"type": kind})
+                if not any(u.get("default") == "true" for u in element.findall("uniqueid")) and kind == ("tmdb" if tag == "movie" else "tvdb"):
+                    new.set("default", "true")
+                new.text = value
+                existing = element.findall("uniqueid")
+                element.insert(list(element).index(existing[-1]) + 1 if existing else len(element), new)
+            for item in matches:
+                element.remove(item)
+            continue
+        matches = element.findall(name)
+        if value and matches:
+            matches[0].text = value
+            matches = matches[1:]
+        elif value:
+            new = ET.Element(name)
+            new.text = value
+            element.insert(min(len(element), NFO_FIELDS[tag].index(name)), new)
+        for item in matches:
+            element.remove(item)
+    ET.indent(element, "  ")
+    inner = (wrapper.text or "") + "".join(ET.tostring(child, encoding="unicode") for child in wrapper)
+    return before + inner + (after if after.strip() else "\n")
+
+
+def nfo_summary(path):
+    """title/season/episode/aired from an episode NFO, quickly (lists of seasons)."""
+    if path.is_symlink() or not path.is_file():
+        return {}
+    with path.open("rb") as handle:
+        text = handle.read(262144).decode("utf-8-sig", errors="replace")
+    result = {}
+    for tag in ("title", "season", "episode", "aired"):
+        match = re.search(r"<" + tag + r">\s*([^<]{1,500}?)\s*</" + tag + r"\s*>", text)
+        if match:
+            value = html.unescape(match.group(1)).strip()
+            if tag in {"season", "episode"}:
+                if value.isdigit():
+                    result[tag] = int(value)
+            elif value:
+                result[tag] = value
+    return result
+
+
+def safe_directory(root, folder):
+    root, folder = Path(root).absolute(), Path(folder).absolute()
+    try:
+        relative = folder.relative_to(root)
+    except ValueError:
+        raise TagError("Title folder is outside the library.")
+    current = root
+    if current.is_symlink() or not current.is_dir():
+        raise TagError("Movie library is unavailable.", 503)
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink() or not current.is_dir():
+            raise TagError("Title folder is unavailable or is a symbolic link.", 409)
+    return folder
+
+
+def file_version(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return str(info.st_mtime_ns) + "-" + str(info.st_size) if stat.S_ISREG(info.st_mode) else None
+
+
+def fanart_state(folder, media_type="movie"):
+    """has_/…_version for the title-level pictures (fanart, poster, and banner for shows)."""
+    state = {}
+    for kind in ("fanart", "poster") + (("banner",) if media_type == "tv" else ()):
+        version = file_version(folder / ART_KINDS[kind]["file"])
+        state["has_" + kind], state[kind + "_version"] = version is not None, version or "0"
+    return state
+
+
+def season_number(name):
+    """Season number from a season folder name (Season 1, Season 01, S01, Specials); None for other folders."""
+    if re.fullmatch(r"(?i)specials?|season[ ._-]*0+", name):
+        return 0
+    match = re.fullmatch(r"(?i)(?:season|series|staffel|saison)[ ._-]*(\d{1,4})|s(\d{1,3})", name)
+    return int(match.group(1) or match.group(2)) if match else None
+
+
+def episode_numbers(name):
+    match = re.search(r"(?i)\bS(\d{1,3})[ ._-]?E(\d{1,4})", name) or re.search(r"(?i)\b(\d{1,2})x(\d{2,3})\b", name)
+    return (int(match.group(1)), int(match.group(2))) if match else (None, None)
+
+
+def norm_lang(value):
+    value = str(value or "").strip().lower()
+    return "" if value in {"", "00", "null", "none", "zxx", "xx"} else {"eng": "en"}.get(value, value)
+
+
+def art_images_fanart_tv(payload, kinds, default=(0, 0), season=None):
+    """fanart.tv images of the given kinds; season limits season art to that season number."""
+    results, seen = [], set()
+    for kind in kinds:
+        for image in payload.get(kind, []) or []:
+            if not isinstance(image, dict):
+                continue
+            if season is not None and str(image.get("season", "")) != str(season):
+                continue
+            url = image_url(image.get("url"), {"assets.fanart.tv"})
+            image_id = str(image.get("id", ""))
+            if not url or not image_id or image_id in seen or not urllib.parse.urlsplit(url).path.startswith("/fanart/"):
+                continue
+            seen.add(image_id)
+            width, height = number(image.get("width")), number(image.get("height"))
+            if not width:
+                width, height = (3840, 2160) if "4k" in kind else default
+            results.append({"id": "fanarttv-" + image_id, "source": "fanart.tv", "url": url, "preview": url.replace("/fanart/", "/preview/", 1),
+                            "width": width, "height": height, "likes": number(image.get("likes")), "lang": norm_lang(image.get("lang"))})
+    return results
+
+
+def art_images_tmdb(payload, key):
+    results, seen = [], set()
+    for image in payload.get(key, []) or []:
+        if not isinstance(image, dict):
+            continue
+        path = str(image.get("file_path", ""))
+        if not re.fullmatch(r"/[A-Za-z0-9_-]{4,80}\.(?:jpg|jpeg|png)", path) or path in seen:
+            continue
+        seen.add(path)
+        results.append({"id": "tmdb-" + path[1:].rsplit(".", 1)[0], "source": "TMDB", "url": "https://image.tmdb.org/t/p/original" + path,
+                        "preview": "https://image.tmdb.org/t/p/" + TMDB_PREVIEW.get(key, "w500") + path, "width": number(image.get("width")),
+                        "height": number(image.get("height")), "likes": number(image.get("vote_count")), "lang": norm_lang(image.get("iso_639_1"))})
+    return results
+
+
+def art_images_tvdb(artworks, types):
+    results, seen = [], set()
+    for image in artworks or []:
+        if not isinstance(image, dict) or number(image.get("type")) not in types:
+            continue
+        url = image_url(image.get("image"), {"artworks.thetvdb.com"})
+        image_id = str(image.get("id", ""))
+        if not url or not image_id or image_id in seen:
+            continue
+        seen.add(image_id)
+        preview = image_url(image.get("thumbnail"), {"artworks.thetvdb.com"}) or url
+        results.append({"id": "tvdb-" + image_id, "source": "TheTVDB", "url": url, "preview": preview, "width": number(image.get("width")),
+                        "height": number(image.get("height")), "likes": 0, "lang": norm_lang(image.get("language"))})
+    return results
+
+
+def sort_art(candidates, kind):
+    if kind == "fanart":
+        return sort_fanart(candidates)
+    # Posters and banners carry text: English first, then text-free, then other languages; largest first within each.
+    rank = lambda lang: 0 if lang == "en" else 1 if lang == "" else 2
+    return sorted(candidates, key=lambda c: (rank(c["lang"]), -c["width"] * c["height"], -c["likes"], c["id"]))
+
+
+def jpeg_dimensions(data, complete=True):
+    """Width and height from a JPEG's frame header. complete=True also requires the end marker."""
+    if not data.startswith(b"\xff\xd8\xff"):
+        raise TagError("The image is not a JPEG.", 415)
+    offset, size = 2, None
+    while offset + 4 <= len(data):
+        if data[offset] != 0xFF:
+            raise TagError("The JPEG is damaged.", 415)
+        marker = data[offset + 1]
+        if marker == 0xFF:
+            offset += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            offset += 2
+            continue
+        if marker == 0xD9:
+            break
+        length = struct.unpack(">H", data[offset + 2:offset + 4])[0]
+        if length < 2 or offset + 2 + length > len(data):
+            raise TagError("The JPEG is incomplete.", 415)
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if length < 7:
+                raise TagError("The JPEG has an invalid frame header.", 415)
+            height, width = struct.unpack(">HH", data[offset + 5:offset + 9])
+            size = (width, height)
+            break
+        offset += 2 + length
+    if not size or not 0 < size[0] <= 16384 or not 0 < size[1] <= 16384:
+        raise TagError("The JPEG has no usable picture size.", 415)
+    if complete and b"\xff\xd9" not in data[-4096:]:
+        raise TagError("The JPEG is incomplete.", 415)
+    return size
+
+
+def image_url(url, hosts=FANART_HOSTS):
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+        port = parsed.port
+    except (ValueError, TypeError):
+        return None
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in hosts or parsed.username or parsed.password or port not in (None, 443, 80):
+        return None
+    return urllib.parse.urlunsplit(("https", parsed.hostname, parsed.path, parsed.query, ""))
+
+
+def fanart_tv_backgrounds(payload, media_type="movie"):
+    return art_images_fanart_tv(payload, ART_KINDS["fanart"]["fanart"]["tv" if media_type == "tv" else "movie"], (0, 0))
+
+
+def tmdb_backdrops(payload):
+    return art_images_tmdb(payload, "backdrops")
+
+
+def sort_fanart(candidates):
+    # Highest resolution first; language-free (true fanart) before artwork with text, then popularity.
+    return sorted(candidates, key=lambda c: (-c["width"] * c["height"], 0 if c["lang"] in {"", "00", "none", "null"} else 1, -c["likes"], c["id"]))
+
+
+def item_id(prefix, relative):
+    return hashlib.sha256((prefix + relative).encode()).hexdigest()[:24]
+
+
+def scan_movies(root, prefix="movie/"):
+    """prefix makes the stable title ID: "movie/" for the original library (IDs kept since 1.0), else the library path."""
+    root = Path(root).absolute()
+    safe_directory(root, root)
+    movies, errors = [], []
+    def visit(folder, depth=0):
+        if depth > 30:
+            errors.append("A folder exceeded the scan depth limit.")
+            return
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: p.name.casefold())
+            files = [p for p in entries if not p.is_symlink() and p.is_file() and not p.name.startswith((".", "@"))]
+            videos = [p for p in files if p.suffix.lower() in VIDEO_EXTENSIONS]
+            nfos = sorted([p for p in files if p.suffix.lower() == ".nfo" and p.name.lower() != "tvshow.nfo"], key=lambda p: (p.name.lower() != "movie.nfo", p.name.casefold()))
+            if videos or nfos:
+                if folder == root:
+                    errors.append("Movie files in the library root need individual folders to use clearlogo.png.")
+                else:
+                    identity = folder_identity(folder.name)
+                    for nfo in nfos:
+                        info = read_nfo(nfo)
+                        identity.update(info)
+                        if info.get("tmdb_id") or info.get("imdb_id"):
+                            break
+                    stats = {p: p.stat() for p in videos + nfos}
+                    signature = [(p.name, stats[p].st_size, stats[p].st_mtime_ns) for p in videos + nfos]
+                    logo = folder / "clearlogo.png"
+                    logo_stat = logo.stat() if logo.is_file() and not logo.is_symlink() else None
+                    relative = str(folder.relative_to(root))
+                    # Date added: when the main (largest) video file arrived; the NFO if there is no video.
+                    main = max(videos or nfos, key=lambda p: stats[p].st_size)
+                    movies.append({**identity, "media_type": "movie", "id": item_id(prefix, relative), "folder": relative, "root": str(root),
+                                   "fingerprint": hashlib.sha256(json.dumps(signature).encode()).hexdigest(), "added": int(stats[main].st_mtime),
+                                   "has_logo": logo_stat is not None, "logo_version": str(logo_stat.st_mtime_ns) if logo_stat else "0", **fanart_state(folder),
+                                   "has_nfo": bool(nfos)})
+                    return
+            for entry in entries:
+                if not entry.name.startswith((".", "@")) and not entry.is_symlink() and entry.is_dir():
+                    visit(entry, depth + 1)
+        except (OSError, TagError) as exc:
+            errors.append("Unable to read folder: " + str(folder.relative_to(root)))
+    visit(root)
+    return movies, errors
+
+
+def scan_tv(root, prefix="tv/"):
+    root = Path(root).absolute()
+    safe_directory(root, root)
+    shows, errors = [], []
+    for folder in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
+        if folder.name.startswith((".", "@")) or folder.is_symlink() or not folder.is_dir():
+            continue
+        if re.fullmatch(r"(?i)(?:season[ ._-]*\d+|s\d{1,2}|specials)", folder.name):
+            continue
+        try:
+            identity = folder_identity(folder.name)
+            identity["source"] = "folder"
+            tvdb = re.search(r"(?i)tvdb[- =_:]*(\d+)", folder.name)
+            identity["tvdb_id"] = int(tvdb.group(1)) if tvdb else None
+            nfo = folder / "tvshow.nfo"
+            if nfo.is_file() and not nfo.is_symlink():
+                identity.update(read_nfo(nfo, "tv"))
+            signature = []
+            # A series is one item. Episodes only contribute to settling its folder.
+            def fingerprint(directory, depth=0):
+                if depth > 8:
+                    return
+                entries = sorted(directory.iterdir(), key=lambda p: p.name)
+                names = {entry.name.lower() for entry in entries}
+                for item in entries:
+                    if item.name.startswith((".", "@")) or item.is_symlink():
+                        continue
+                    if item.is_dir():
+                        fingerprint(item, depth+1)
+                    elif item.is_file() and (item.suffix.lower() in VIDEO_EXTENSIONS or item.name.lower() == "tvshow.nfo"):
+                        details = item.stat()
+                        signature.append((str(item.relative_to(folder)), details.st_size, details.st_mtime_ns))
+                        if item.suffix.lower() in VIDEO_EXTENSIONS:
+                            newest[0] = max(newest[0], int(details.st_mtime))
+                            if directory != folder and season_number(directory.name) is not None:
+                                seasons.add(season_number(directory.name))
+                            if (item.stem + "-thumb.jpg").lower() not in names:
+                                missing_thumbs[0] += 1
+                            if (item.stem + ".nfo").lower() not in names:
+                                missing_nfos[0] += 1
+            newest = [0]  # Date added for a show: when its latest episode arrived.
+            seasons, missing_thumbs, missing_nfos = set(), [0], [0]  # for "Missing artwork": season posters and episode pictures
+            fingerprint(folder)
+            season_posters = set()
+            for entry in folder.iterdir():
+                match = re.fullmatch(r"(?i)season(?:(\d{1,4})|-(specials))-poster\.jpg", entry.name)
+                if match and entry.is_file() and not entry.is_symlink():
+                    season_posters.add(0 if match.group(2) else int(match.group(1)))
+            logo = folder / "clearlogo.png"
+            logo_stat = logo.stat() if logo.is_file() and not logo.is_symlink() else None
+            relative = str(folder.relative_to(root))
+            shows.append({**identity, "media_type": "tv", "id": item_id(prefix, relative), "folder": relative, "root": str(root),
+                          "fingerprint": hashlib.sha256(json.dumps(signature).encode()).hexdigest(), "added": newest[0] or int(folder.stat().st_mtime),
+                          "has_logo": logo_stat is not None, "logo_version": str(logo_stat.st_mtime_ns) if logo_stat else "0", **fanart_state(folder, "tv"),
+                          "missing_season_posters": len(seasons - season_posters), "missing_thumbs": missing_thumbs[0],
+                          "has_nfo": nfo.is_file() and not nfo.is_symlink(), "missing_episode_nfos": missing_nfos[0]})
+        except OSError:
+            errors.append("Unable to read TV show folder: " + folder.name)
+    return shows, errors
+
+
+def number(value, fallback=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def rank_candidates(payload, media_type="movie"):
+    candidates = []
+    seen = set()
+    for kind in (("hdtvlogo", "clearlogo") if media_type == "tv" else ("hdmovielogo", "movielogo")):
+        for image in payload.get(kind, []) or []:
+            if not isinstance(image, dict):
+                continue
+            url = image.get("url", "")
+            try:
+                parsed = urllib.parse.urlsplit(url)
+                port = parsed.port
+            except (ValueError, TypeError):
+                continue
+            if parsed.scheme not in {"http", "https"} or parsed.hostname != "assets.fanart.tv" or parsed.username or parsed.password:
+                continue
+            if port not in (None, 443, 80) or not parsed.path.startswith("/fanart/"):
+                continue
+            image_id = str(image.get("id", ""))
+            if not image_id or image_id in seen:
+                continue
+            seen.add(image_id)
+            candidates.append({"id": image_id, "url": urllib.parse.urlunsplit(("https", "assets.fanart.tv", parsed.path, parsed.query, "")),
+                               "lang": str(image.get("lang", "")), "width": number(image.get("width")),
+                               "height": number(image.get("height")), "likes": number(image.get("likes")), "kind": kind})
+    def score(item):
+        lang = item["lang"].lower()
+        return (0 if lang == "en" else 1 if lang in {"00", "", "none"} else 2,
+                0 if item["kind"] in {"hdmovielogo", "hdtvlogo"} else 1,
+                -item["width"] * item["height"], -item["likes"], item["id"])
+    candidates.sort(key=score)
+    recommended = next((c["id"] for c in candidates if c["lang"].lower() in {"en", "00", "", "none"}), None)
+    for item in candidates:
+        item["recommended"] = item["id"] == recommended
+    return candidates
+
+
+def validate_png(data):
+    if len(data) > MAX_IMAGE_BYTES or not data.startswith(PNG_SIGNATURE):
+        raise TagError("Downloaded artwork is not a valid PNG.", 502)
+    offset, chunks, compressed, header = 8, [], bytearray(), None
+    ended = False
+    while offset + 12 <= len(data):
+        length = struct.unpack(">I", data[offset:offset + 4])[0]
+        kind = data[offset + 4:offset + 8]
+        end = offset + 12 + length
+        if end > len(data):
+            raise TagError("Downloaded PNG is incomplete.", 502)
+        value = data[offset + 8:offset + 8 + length]
+        crc = struct.unpack(">I", data[offset + 8 + length:end])[0]
+        if zlib.crc32(kind + value) & 0xffffffff != crc:
+            raise TagError("Downloaded PNG failed its integrity check.", 502)
+        if not chunks and kind != b"IHDR":
+            raise TagError("Downloaded PNG has no header.", 502)
+        if kind == b"IHDR":
+            if header is not None or length != 13:
+                raise TagError("Downloaded PNG has an invalid header.", 502)
+            header = struct.unpack(">IIBBBBB", value)
+        elif kind == b"IDAT":
+            compressed.extend(value)
+        elif kind == b"IEND":
+            if length or end != len(data):
+                raise TagError("Downloaded PNG has an invalid ending.", 502)
+            ended = True
+            break
+        chunks.append(kind)
+        offset = end
+    if not ended or not header or not compressed:
+        raise TagError("Downloaded PNG is incomplete.", 502)
+    width, height, depth, color, compression, filtering, interlace = header
+    legal_depths = {0: {1, 2, 4, 8, 16}, 2: {8, 16}, 3: {1, 2, 4, 8}, 4: {8, 16}, 6: {8, 16}}
+    if not 0 < width <= 8192 or not 0 < height <= 8192 or width * height > 32_000_000 or depth not in legal_depths.get(color, set()) or compression or filtering or interlace not in {0, 1}:
+        raise TagError("Downloaded PNG has unsupported dimensions or encoding.", 502)
+    if color == 3 and b"PLTE" not in chunks:
+        raise TagError("Downloaded PNG has no palette.", 502)
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+    passes = [(0, 0, 1, 1)] if interlace == 0 else [(0,0,8,8),(4,0,8,8),(0,4,4,8),(2,0,4,4),(0,2,2,4),(1,0,2,2),(0,1,1,2)]
+    rows = []
+    for x, y, dx, dy in passes:
+        w, h = max(0, (width-x+dx-1)//dx), max(0, (height-y+dy-1)//dy)
+        if w and h:
+            rows.extend([1 + (w * channels * depth + 7)//8] * h)
+    expected = sum(rows)
+    try:
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(bytes(compressed), expected + 1)
+        if not inflater.eof or inflater.unused_data or len(raw) != expected:
+            raise ValueError()
+        cursor = 0
+        for row_length in rows:
+            if raw[cursor] > 4:
+                raise ValueError()
+            cursor += row_length
+    except (zlib.error, ValueError):
+        raise TagError("Downloaded PNG pixel data is damaged.", 502)
+    return width, height
+
+
+class RestrictedRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allowed):
+        self.allowed = allowed
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        if parsed.scheme != "https" or parsed.hostname not in self.allowed or parsed.port not in (None, 443) or parsed.username or parsed.password:
+            raise TagError("Artwork service returned an unsafe redirect.", 502)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def read_secret(path):
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+class Services:
+    def __init__(self):
+        # Keys typed in Settings win; otherwise the private key files. Read on every use, so no restart is needed.
+        self.key_files = {"fanart": os.environ.get("FANART_API_KEY_FILE"), "tmdb": os.environ.get("TMDB_API_KEY_FILE"), "tvdb": os.environ.get("TVDB_API_KEY_FILE")}
+        self.key_overrides = {}
+        self.cache, self.cache_lock = {}, threading.Lock()
+        self.tvdb_token = (0.0, "")
+        self.radarr_key = read_secret(os.environ.get("RADARR_API_KEY_FILE"))
+        # Radarr and Sonarr are optional helpers for identifying folders; without them Tag searches TMDB and TheTVDB.
+        self.radarr_url = os.environ.get("RADARR_URL", "").rstrip("/")
+        self.radarr_cache = {}
+        self.sonarr_key = read_secret(os.environ.get("SONARR_API_KEY_FILE"))
+        self.sonarr_url = os.environ.get("SONARR_URL", "").rstrip("/")
+        self.lock = threading.RLock()
+        self.stop_event = None
+
+    def key(self, name):
+        return self.key_overrides.get(name) or read_secret(self.key_files.get(name))
+
+    fanart_key = property(lambda self: self.key("fanart"))
+    tmdb_key = property(lambda self: self.key("tmdb"))
+    tvdb_key = property(lambda self: self.key("tvdb"))
+
+    def cached(self, name, fetch, ttl=3600):
+        """Provider answers are reused for an hour; failures are never kept."""
+        with self.cache_lock:
+            hit = self.cache.get(name)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
+        value = fetch()
+        with self.cache_lock:
+            if len(self.cache) > 400:
+                self.cache.clear()
+            self.cache[name] = (time.time(), value)
+        return value
+
+    def forget(self):
+        with self.cache_lock:
+            self.cache.clear()
+        self.tvdb_token = (0.0, "")
+
+    def request(self, url, headers=None, limit=MAX_IMAGE_BYTES, allowed=None, data=None):
+        if self.stop_event and self.stop_event.is_set():
+            raise TagError("Tag is stopping. The request will resume later.", 503)
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in {"https", "http"} or parsed.username or parsed.password:
+            raise TagError("Service URL is invalid.", 503)
+        if allowed and (parsed.scheme != "https" or parsed.hostname not in allowed or parsed.port not in (None, 443)):
+            raise TagError("Artwork URL is not permitted.", 502)
+        opener = urllib.request.build_opener(RestrictedRedirect(allowed or {parsed.hostname}))
+        request = urllib.request.Request(url, data=data, headers={"User-Agent": "Tag/" + VERSION, **(headers or {})})
+        try:
+            with opener.open(request, timeout=20) as response:
+                if number(response.headers.get("Content-Length")) > limit:
+                    raise TagError("Service response is too large.", 502)
+                deadline, body = time.monotonic() + 40, bytearray()
+                while len(body) <= limit:
+                    if self.stop_event and self.stop_event.is_set():
+                        raise TagError("Tag is stopping. The request will resume later.", 503)
+                    if time.monotonic() > deadline:
+                        raise TagError("Service response timed out.", 504)
+                    block = response.read(min(65536, limit + 1 - len(body)))
+                    if not block:
+                        break
+                    body.extend(block)
+                if len(body) > limit:
+                    raise TagError("Service response is too large.", 502)
+                return bytes(body)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise TagError("No artwork was found for this title.", 404)
+            if exc.code in (401, 403):
+                raise TagError("The service rejected its API key. Check the key in Settings.", 503)
+            if exc.code == 429:
+                raise TagError("The service is busy. Tag will retry later.", 429, max(60, number(exc.headers.get("Retry-After"), 300)))
+            raise TagError("The artwork service returned an error.", 502)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise TagError("Could not reach the artwork service. Tag will retry later.", 502)
+
+    def json(self, url, headers=None, allowed=None, data=None):
+        try:
+            return json.loads(self.request(url, headers, 8 * 1024 * 1024, allowed, data))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise TagError("The service returned invalid data.", 502)
+
+    def fanart_payload(self, identity, media_type="movie"):
+        key = self.fanart_key
+        if not key:
+            raise TagError("Add a fanart.tv API key in Settings.", 503)
+        endpoint = "tv" if media_type == "tv" else "movies"
+        def fetch():
+            with self.lock:
+                data = self.json("https://webservice.fanart.tv/v3.2/" + endpoint + "/" + urllib.parse.quote(str(identity)), {"api-key": key}, {"webservice.fanart.tv"})
+            if not isinstance(data, dict):
+                raise TagError("fanart.tv returned invalid data.", 502)
+            return data
+        return self.cached(("fanart", endpoint, str(identity)), fetch, 600)
+
+    def artwork(self, identity, media_type="movie"):
+        return rank_candidates(self.fanart_payload(identity, media_type), media_type)
+
+    def download(self, url):
+        data = self.request(url, allowed={"assets.fanart.tv"})
+        validate_png(data)
+        return data
+
+    def fanart_tv(self, identity, media_type="movie"):
+        return fanart_tv_backgrounds(self.fanart_payload(identity, media_type), media_type)
+
+    def tmdb(self, path, query=None):
+        query = dict(query or {})
+        headers = {"Accept": "application/json"}
+        # A v4 read access token is a JWT; a v3 API key goes in the query string.
+        if self.tmdb_key.startswith("eyJ"):
+            headers["Authorization"] = "Bearer " + self.tmdb_key
+        else:
+            query["api_key"] = self.tmdb_key
+        url = "https://api.themoviedb.org/3" + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        data = self.json(url, headers, {"api.themoviedb.org"})
+        if not isinstance(data, dict):
+            raise TagError("TMDB returned invalid data.", 502)
+        return data
+
+    def tmdb_id(self, identity, media_type="movie", tmdb_hint=None):
+        """identity is Tag's resolved ID: TVDB for shows, TMDB number or IMDb tt-ID for movies."""
+        if not self.tmdb_key:
+            raise TagError("Add a TMDB API key in Settings.", 503)
+        kind = "tv" if media_type == "tv" else "movie"
+        tmdb_id = number(tmdb_hint) or (number(identity) if kind == "movie" else 0)
+        if not tmdb_id:
+            source = "tvdb_id" if kind == "tv" else "imdb_id"
+            found = self.cached(("tmdb-find", kind, str(identity)), lambda: self.tmdb("/find/" + urllib.parse.quote(str(identity)), {"external_source": source}).get(kind + "_results") or [])
+            tmdb_id = number(found[0].get("id")) if found and isinstance(found[0], dict) else 0
+            if not tmdb_id:
+                raise TagError("TMDB has no entry for this title.", 404)
+        return tmdb_id
+
+    def tmdb_images(self, identity, media_type="movie", tmdb_hint=None, season=None, episode=None):
+        kind = "tv" if media_type == "tv" else "movie"
+        path = "/" + kind + "/" + str(self.tmdb_id(identity, media_type, tmdb_hint))
+        if season is not None:
+            path += "/season/" + str(int(season)) + ("/episode/" + str(int(episode)) if episode is not None else "")
+        return self.cached(("tmdb", path), lambda: self.tmdb(path + "/images"))
+
+    def tmdb_details(self, identity, tmdb_hint=None):
+        path = "/movie/" + str(self.tmdb_id(identity, "movie", tmdb_hint))
+        return self.cached(("tmdb", path, "details"), lambda: self.tmdb(path, {"append_to_response": "credits,release_dates"}))
+
+    def tmdb_fanart(self, identity, media_type="movie", tmdb_hint=None):
+        return tmdb_backdrops(self.tmdb_images(identity, media_type, tmdb_hint))
+
+    def tvdb(self, path):
+        """TheTVDB v4: log in with the API key, keep the token, and log in again once if it has expired."""
+        key = self.tvdb_key
+        if not key:
+            raise TagError("Add a TheTVDB API key in Settings.", 503)
+        for attempt in (0, 1):
+            made, token = self.tvdb_token
+            if not token or time.time() - made > 20 * 24 * 3600 or attempt:
+                login = self.json("https://api4.thetvdb.com/v4/login", {"Content-Type": "application/json", "Accept": "application/json"},
+                                  {"api4.thetvdb.com"}, json.dumps({"apikey": key}).encode())
+                token = str(((login or {}).get("data") or {}).get("token") or "")
+                if not token:
+                    raise TagError("TheTVDB did not accept the API key.", 503)
+                self.tvdb_token = (time.time(), token)
+            try:
+                data = self.json("https://api4.thetvdb.com/v4" + path, {"Authorization": "Bearer " + token, "Accept": "application/json"}, {"api4.thetvdb.com"})
+            except TagError as exc:
+                if exc.status == 503 and not attempt:
+                    continue
+                raise
+            if not isinstance(data, dict) or not isinstance(data.get("data"), (dict, list)):
+                raise TagError("TheTVDB returned invalid data.", 502)
+            return data["data"]
+
+    def tvdb_cached(self, path):
+        return self.cached(("tvdb", path), lambda: self.tvdb(path))
+
+    def tvdb_series_artworks(self, tvdb_id):
+        return self.tvdb_cached("/series/" + str(int(tvdb_id)) + "/artworks").get("artworks") or []
+
+    def tvdb_series(self, tvdb_id):
+        return self.tvdb_cached("/series/" + str(int(tvdb_id)) + "/extended?short=true")
+
+    def tvdb_season(self, tvdb_id, season):
+        """The aired-order season with that number: its artwork and episodes."""
+        seasons = self.tvdb_series(tvdb_id).get("seasons") or []
+        found = [s for s in seasons if isinstance(s, dict) and number(s.get("number"), -1) == int(season) and ((s.get("type") or {}).get("type") or "official") == "official"]
+        if not found:
+            raise TagError("TheTVDB has no season " + str(season) + " for this show.", 404)
+        return self.tvdb_cached("/seasons/" + str(int(found[0]["id"])) + "/extended")
+
+    def tvdb_translation(self, record, identity):
+        """English name and overview; {} when TheTVDB has no English text."""
+        try:
+            data = self.tvdb_cached("/" + record + "/" + str(int(identity)) + "/translations/eng")
+        except TagError as exc:
+            if exc.status == 404:
+                return {}
+            raise
+        return data if isinstance(data, dict) else {}
+
+    def download_fanart(self, url):
+        if not image_url(url):
+            raise TagError("Artwork URL is not permitted.", 400)
+        return as_jpeg(self.request(url, limit=MAX_FANART_BYTES, allowed=FANART_HOSTS))
+
+    def connection(self, media_type):
+        return (self.sonarr_url, self.sonarr_key, "series", "tvdbId", "tvdb_id") if media_type == "tv" else (self.radarr_url, self.radarr_key, "movie", "tmdbId", "tmdb_id")
+
+    def radarr_movies(self, media_type="movie"):
+        base, key, resource, _, _ = self.connection(media_type)
+        if not key or not base:
+            return []
+        with self.lock:
+            cached = self.radarr_cache.get(media_type, (0, []))
+            if time.time() - cached[0] > 300:
+                data = self.json(base + "/api/v3/" + resource, {"X-Api-Key": key})
+                if not isinstance(data, list):
+                    raise TagError("The media manager returned invalid library data.", 502)
+                cached = self.radarr_cache[media_type] = (time.time(), data)
+            return [item for item in cached[1] if isinstance(item, dict)]
+
+    def provider_matches(self, movie):
+        """Without Radarr/Sonarr: search TMDB (movies) or TheTVDB (shows) for the folder's title and year."""
+        tv = movie.get("media_type") == "tv"
+        title, year = str(movie["title"]), movie.get("year")
+        if tv:
+            if not self.tvdb_key:
+                raise TagError("Add a TheTVDB API key in Settings so Tag can identify shows.", 503)
+            def search(with_year):
+                query = {"query": title, "type": "series", **({"year": year} if with_year and year else {})}
+                return search_results_tvdb(self.tvdb("/search?" + urllib.parse.urlencode(query)))[:20]
+        else:
+            if not self.tmdb_key:
+                raise TagError("Add a TMDB API key in Settings so Tag can identify movies.", 503)
+            def search(with_year):
+                query = {"query": title, **({"year": year} if with_year and year else {})}
+                return search_results_tmdb(self.tmdb("/search/movie", query))[:20]
+        found = self.cached(("search", tv, title, year), lambda: search(True))
+        if not found and year:
+            found = self.cached(("search", tv, title, None), lambda: search(False))
+        return found
+
+    def matches(self, movie):
+        base, key, resource, id_field, public_id = self.connection(movie.get("media_type", "movie"))
+        if not key or not base:
+            return self.provider_matches(movie)
+        query = str(movie["title"]) + (" " + str(movie["year"]) if movie.get("year") else "")
+        data = self.json(base + "/api/v3/" + resource + "/lookup?" + urllib.parse.urlencode({"term": query}), {"X-Api-Key": key})
+        if not isinstance(data, list):
+            raise TagError("The media manager returned invalid search results.", 502)
+        results, seen = [], set()
+        for item in data[:50]:
+            if not isinstance(item, dict):
+                continue
+            identity = number(item.get(id_field))
+            if identity > 0 and identity not in seen:
+                seen.add(identity)
+                results.append({public_id: identity, "title": str(item.get("title", "")), "year": number(item.get("year")) or None})
+        return results
+
+
+def search_results_tmdb(payload):
+    results = []
+    for item in (payload or {}).get("results") or []:
+        if isinstance(item, dict) and number(item.get("id")) > 0:
+            results.append({"tmdb_id": number(item["id"]), "title": str(item.get("title") or item.get("name") or ""),
+                            "year": number(str(item.get("release_date") or "")[:4]) or None,
+                            "popularity": float(item.get("popularity") or 0) if isinstance(item.get("popularity"), (int, float)) else 0.0})
+    return results
+
+
+def search_results_tvdb(items):
+    results, seen = [], set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        identity = number(item.get("tvdb_id") or str(item.get("id") or "").replace("series-", ""))
+        if identity > 0 and identity not in seen:
+            seen.add(identity)
+            results.append({"tvdb_id": identity, "title": str(item.get("name") or ""), "year": number(item.get("year")) or None})
+    return results
+
+
+def select_match(movie, results):
+    exact = [item for item in results if normalized(item["title"]) == normalized(movie["title"]) and (not movie.get("year") or item.get("year") == movie["year"])]
+    if len(exact) == 1:
+        return exact[0]
+    # TMDB can list several titles with the same name and year (a film and an obscure short, say).
+    # Take the clear favourite only when it is far more popular than the next; near ties still ask.
+    ranked = sorted(exact, key=lambda item: item.get("popularity") or 0, reverse=True)
+    if len(ranked) > 1 and (ranked[0].get("popularity") or 0) >= 5 * max(ranked[1].get("popularity") or 0, 0.5):
+        return ranked[0]
+    return None
+
+
+def retry_delay(attempts, error=None):
+    if error and error.status == 404:
+        return 24 * 60 * 60
+    return max(min(60 * 2 ** min(max(attempts - 1, 0), 10), 6 * 60 * 60), (error.retry_after or 0) if error else 0)
+
+
+def open_movie_directory(root, folder):
+    directory = safe_directory(root, folder)
+    descriptor = os.open(Path(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in directory.relative_to(Path(root).absolute()).parts:
+            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def install_logo(root, folder, data_dir, movie_id, data, replace=False):
+    validate_png(data)
+    directory = safe_directory(root, Path(root) / folder)
+    # Operate relative to an open directory descriptor; reject symbolic links.
+    directory_fd = open_movie_directory(root, directory)
+    temporary = ".tag-clearlogo-" + uuid.uuid4().hex + ".tmp"
+    try:
+        try:
+            old_stat = os.stat("clearlogo.png", dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            old_stat = None
+        if old_stat and not stat.S_ISREG(old_stat.st_mode):
+            raise TagError("Existing clearlogo.png is not a regular file.", 409)
+        if old_stat and not replace:
+            return False
+        if old_stat and old_stat.st_size > MAX_IMAGE_BYTES:
+            raise TagError("Existing logo is too large to safely back up.", 409)
+        if old_stat:
+            backup_dir = Path(data_dir) / "backups" / movie_id
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup = backup_dir / (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex + ".png")
+            old_fd = os.open("clearlogo.png", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            with os.fdopen(old_fd, "rb") as source, backup.open("xb") as target:
+                while True:
+                    block = source.read(65536)
+                    if not block:
+                        break
+                    target.write(block)
+                target.flush()
+                os.fsync(target.fileno())
+        temp_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=directory_fd)
+        with os.fdopen(temp_fd, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        safe_directory(root, directory)
+        live_stat, opened_stat = directory.stat(), os.fstat(directory_fd)
+        if (live_stat.st_ino, live_stat.st_dev) != (opened_stat.st_ino, opened_stat.st_dev):
+            raise TagError("The folder moved while downloading. Please try again.", 409)
+        if replace:
+            # Refuse races where another process changed the logo since backup.
+            try:
+                now_stat = os.stat("clearlogo.png", dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                now_stat = None
+            if (old_stat is None) != (now_stat is None) or (old_stat and (old_stat.st_ino, old_stat.st_mtime_ns, old_stat.st_size) != (now_stat.st_ino, now_stat.st_mtime_ns, now_stat.st_size)):
+                raise TagError("The logo changed while downloading. Please try again.", 409)
+            os.replace(temporary, "clearlogo.png", src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        else:
+            try:
+                os.link(temporary, "clearlogo.png", src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+            except FileExistsError:
+                return False
+        os.fsync(directory_fd)
+        return True
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory_fd)
+        os.close(directory_fd)
+
+
+def install_file(root, folder, name, data_dir, movie_id, data, backup_label):
+    """Write folder/name atomically, replacing any existing file; the old one is kept in data/backups/<id>/."""
+    if not re.fullmatch(r"[^/\\\x00]{1,240}", name) or name.startswith((".", "@")):
+        raise TagError("Invalid file name.", 400)
+    directory = safe_directory(root, Path(root) / folder)
+    directory_fd = open_movie_directory(root, directory)
+    temporary = ".tag-" + uuid.uuid4().hex + ".tmp"
+    try:
+        try:
+            old_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            old_stat = None
+        if old_stat and not stat.S_ISREG(old_stat.st_mode):
+            raise TagError("The existing " + name + " is not a regular file.", 409)
+        if old_stat:
+            backup_dir = Path(data_dir) / "backups" / movie_id
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            label = re.sub(r"[^A-Za-z0-9_-]+", "-", backup_label)[:60]
+            backup = backup_dir / (label + "-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8] + Path(name).suffix.lower())
+            old_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            with os.fdopen(old_fd, "rb") as source, backup.open("xb") as target:
+                while True:
+                    block = source.read(1024 * 1024)
+                    if not block:
+                        break
+                    target.write(block)
+                target.flush()
+                os.fsync(target.fileno())
+        temp_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=directory_fd)
+        with os.fdopen(temp_fd, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        safe_directory(root, directory)
+        live_stat, opened_stat = directory.stat(), os.fstat(directory_fd)
+        if (live_stat.st_ino, live_stat.st_dev) != (opened_stat.st_ino, opened_stat.st_dev):
+            raise TagError("The folder moved while saving. Please try again.", 409)
+        os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.fsync(directory_fd)
+        return True
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory_fd)
+        os.close(directory_fd)
+
+
+def install_jpeg(root, folder, name, data_dir, movie_id, data, backup_label):
+    size = jpeg_dimensions(data)
+    if len(data) > MAX_FANART_BYTES:
+        raise TagError("The image is larger than 40 MB.", 413)
+    install_file(root, folder, name, data_dir, movie_id, data, backup_label)
+    return size
+
+
+def install_fanart(root, folder, data_dir, movie_id, data):
+    """Write fanart.jpg into the title folder, replacing any existing one. The old file is kept in data/backups."""
+    return install_jpeg(root, folder, FANART_NAME, data_dir, movie_id, data, "fanart")
+
+
+def as_jpeg(data):
+    """Downloads are saved as JPEG: JPEGs as they are, other pictures (PNG, WebP) converted with Pillow."""
+    if data.startswith(b"\xff\xd8\xff"):
+        jpeg_dimensions(data)
+        return data
+    try:
+        from PIL import Image
+    except ImportError:
+        raise TagError("The image is not a JPEG.", 415)
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image = image.convert("RGB")
+            output = io.BytesIO()
+            image.save(output, "JPEG", quality=93)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise TagError("The image could not be read.", 415)
+    data = output.getvalue()
+    jpeg_dimensions(data)
+    return data
+
+
+def make_thumbnail(data, box=THUMB_SIZE):
+    """A small JPEG of a picture for the lists. Needs Pillow (installed in the container)."""
+    try:
+        from PIL import Image
+    except ImportError:
+        raise TagError("Thumbnails need Pillow, which is not installed.", 503)
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.draft("RGB", (box[0] * 2, box[1] * 2))  # decode JPEGs at reduced size: fast, little memory
+            image = image.convert("RGB")
+            image.thumbnail(box)
+            output = io.BytesIO()
+            image.save(output, "JPEG", quality=82, optimize=True)
+            return output.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise TagError("The fanart image could not be read.", 415)
+
+
+class App:
+    def __init__(self, root=None, data_dir=None, services=None, interval=None, settle=None, tv_root=None, auto_fetch=None, media_base=None):
+        self.root = Path(root or os.environ.get("TAG_MOVIES_DIR", "/Media/Movies")).absolute()
+        self.tv_root = Path(tv_root or os.environ.get("TAG_TV_DIR", "/Media/TV Shows")).absolute() if tv_root is not False else None
+        # Settings › Folders may only choose folders below this one (the media share mounted in the container).
+        self.media_base = Path(media_base or os.environ.get("TAG_MEDIA_BASE") or self.root.parent).absolute()
+        self.auto_fetch = (os.environ.get("TAG_AUTO_FETCH", "true").lower() in {"true", "1", "yes"}) if auto_fetch is None else auto_fetch
+        self.data_dir = Path(data_dir or os.environ.get("TAG_DATA_DIR", "/data")).absolute()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.data_dir / "tag.sqlite3", check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS movies (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        self.db.commit()
+        self.lock = threading.RLock()
+        self.scan_lock = threading.Lock()
+        self.services = services or Services()
+        self.default_interval = max(10, number(interval if interval is not None else os.environ.get("TAG_SCAN_SECONDS", os.environ.get("TAG_SCAN_INTERVAL")), 60))
+        self.settle = max(60, number(settle if settle is not None else os.environ.get("TAG_SETTLE_SECONDS"), 60))
+        self.stop_event, self.wake, self.rescan = threading.Event(), threading.Event(), threading.Event()
+        if isinstance(self.services, Services):
+            self.services.stop_event = self.stop_event
+        self.last_scan, self.scan_error = None, None
+        self.library_errors = {}  # watched folder -> problem from its last scan (None = fine)
+        self.threads = []
+        self.fanart_sizes = {}
+        self.art_cache = {}
+        self.thumb_lock = threading.Lock()
+        (self.data_dir / "thumbs").mkdir(exist_ok=True)
+        self.settings = self.load_settings()
+        self.apply_settings()
+        with self.lock:
+            for movie in self._all():
+                if movie.get("status") == "fetching":
+                    movie.update(status="queued", message="Resuming interrupted download.")
+                    self._save(movie)
+                if movie.get("filling"):
+                    movie.update(filling=False)
+                    self._save(movie)
+
+    # ----- Settings: folders to watch, scan frequency, provider keys (kept in data/settings.json, mode 600) -----
+    def load_settings(self):
+        path = self.data_dir / "settings.json"
+        try:
+            settings = json.loads(path.read_text())
+            return settings if isinstance(settings, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            LOG.error("settings.json could not be read; using the defaults")
+            return {}
+
+    @property
+    def automatic(self):
+        """Settings › Fill in missing items automatically (on unless turned off): logos, pictures and NFOs."""
+        return self.auto_fetch and self.settings.get("auto_fill", True) is not False
+
+    def apply_settings(self):
+        self.interval = max(10, number(self.settings.get("scan_seconds"), self.default_interval))
+        keys = self.settings.get("keys") if isinstance(self.settings.get("keys"), dict) else {}
+        if hasattr(self.services, "key_overrides"):
+            self.services.key_overrides = {name: str(keys[name]) for name in KEY_NAMES if keys.get(name)}
+            self.services.forget()
+        self.art_cache.clear()
+
+    def libraries(self):
+        """[(path, media_type, id prefix)]. The original two folders keep their 1.0 title IDs."""
+        configured = self.settings.get("libraries")
+        if not isinstance(configured, list) or not configured:
+            configured = [{"path": str(self.root), "type": "movie"}] + ([{"path": str(self.tv_root), "type": "tv"}] if self.tv_root else [])
+        result = []
+        for entry in configured:
+            path, media_type = Path(str(entry.get("path"))).absolute(), entry.get("type")
+            legacy = (media_type == "movie" and path == self.root) or (media_type == "tv" and path == self.tv_root)
+            result.append((path, media_type, (media_type + "/") if legacy else (media_type + ":" + str(path) + "/")))
+        return result
+
+    def public_settings(self):
+        keys = self.settings.get("keys") if isinstance(self.settings.get("keys"), dict) else {}
+        files = getattr(self.services, "key_files", {})
+        return {"libraries": [{"path": str(path), "type": media_type, "available": path.is_dir() and not path.is_symlink()} for path, media_type, _ in self.libraries()],
+                "scan_seconds": self.interval, "media_base": str(self.media_base), "auto_fill": self.settings.get("auto_fill", True) is not False,
+                "keys": {name: {"saved": bool(keys.get(name)), "file": bool(read_secret(files.get(name)))} for name in KEY_NAMES}}
+
+    def save_settings(self, body):
+        settings = json.loads(json.dumps(self.settings))
+        if "libraries" in body:
+            libraries = body["libraries"]
+            if not isinstance(libraries, list) or not 1 <= len(libraries) <= 20:
+                raise TagError("Choose between 1 and 20 folders to watch.")
+            cleaned = []
+            for entry in libraries:
+                if not isinstance(entry, dict) or entry.get("type") not in {"movie", "tv"} or not isinstance(entry.get("path"), str):
+                    raise TagError("Each folder needs a path and Movies or TV Shows.")
+                path = Path(entry["path"]).absolute()
+                if ".." in Path(entry["path"]).parts or path == self.media_base:
+                    raise TagError("Choose a folder inside " + str(self.media_base) + ".")
+                try:
+                    safe_directory(self.media_base, path)
+                except TagError:
+                    raise TagError(str(path) + " is not a folder Tag can use.")
+                if any(path == other or path in other.parents or other in path.parents for other, _ in cleaned):
+                    raise TagError("Folders can't be inside one another: " + str(path))
+                cleaned.append((path, entry["type"]))
+            settings["libraries"] = [{"path": str(path), "type": media_type} for path, media_type in cleaned]
+        if "scan_seconds" in body:
+            seconds = body["scan_seconds"]
+            if isinstance(seconds, bool) or not isinstance(seconds, int) or not 60 <= seconds <= 86400:
+                raise TagError("Scan every 1 minute to 24 hours.")
+            settings["scan_seconds"] = seconds
+        if "auto_fill" in body:
+            if not isinstance(body["auto_fill"], bool):
+                raise TagError("Choose on or off for automatic filling.")
+            settings["auto_fill"] = body["auto_fill"]
+        if "keys" in body:
+            if not isinstance(body["keys"], dict):
+                raise TagError("Keys must be an object.")
+            keys = dict(settings.get("keys") or {})
+            for name, value in body["keys"].items():
+                if name not in KEY_NAMES:
+                    raise TagError("Unknown key: " + str(name))
+                if value is None or value == "":
+                    keys.pop(name, None)
+                elif not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{8,1200}", value.strip()):
+                    raise TagError("That " + {"fanart": "fanart.tv", "tmdb": "TMDB", "tvdb": "TheTVDB"}[name] + " key doesn't look right.")
+                else:
+                    keys[name] = value.strip()
+            settings["keys"] = keys
+        path = self.data_dir / "settings.json"
+        temporary = self.data_dir / (".settings-" + uuid.uuid4().hex + ".tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(settings, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        with self.lock:
+            self.settings = settings
+            self.apply_settings()
+        self.rescan.set()
+        return self.public_settings()
+
+    def check_keys(self):
+        """Try each provider once with its current key."""
+        tests = {"fanart": lambda: self.services.fanart_payload(27205, "movie"), "tmdb": lambda: self.services.tmdb("/configuration"),
+                 "tvdb": lambda: self.services.tvdb("/series/355567")}
+        result = {}
+        for name, test in tests.items():
+            if not self.services.key(name):
+                result[name] = {"ok": False, "message": "No key"}
+                continue
+            try:
+                test()
+                result[name] = {"ok": True, "message": "Working"}
+            except TagError as exc:
+                result[name] = {"ok": False, "message": str(exc)}
+        return result
+
+    def folders(self, path=None):
+        """Folders below the media share, for choosing what to watch."""
+        current = Path(path).absolute() if path else self.media_base
+        if ".." in Path(str(path or "")).parts or (current != self.media_base and self.media_base not in current.parents):
+            raise TagError("Choose a folder inside " + str(self.media_base) + ".")
+        safe_directory(self.media_base, current)
+        entries = []
+        for entry in sorted(current.iterdir(), key=lambda p: p.name.casefold()):
+            if entry.name.startswith((".", "@", "#")) or entry.is_symlink() or not entry.is_dir():
+                continue
+            entries.append({"name": entry.name, "path": str(entry)})
+            if len(entries) >= 500:
+                break
+        return {"path": str(current), "parent": str(current.parent) if current != self.media_base else None, "folders": entries}
+
+    # ----- Library -----
+    def _all(self):
+        return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM movies")]
+
+    def _save(self, movie):
+        self.db.execute("INSERT INTO movies(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", (movie["id"], json.dumps(movie)))
+        self.db.commit()
+
+    def get(self, movie_id):
+        with self.lock:
+            row = self.db.execute("SELECT data FROM movies WHERE id=?", (movie_id,)).fetchone()
+        if not row:
+            raise TagError("Movie not found.", 404)
+        movie = json.loads(row[0])
+        if not movie.get("active", True):
+            raise TagError("Movie is no longer in the library.", 404)
+        return movie
+
+    def scan(self, now=None):
+        if not self.scan_lock.acquire(blocking=False):
+            return
+        try:
+            now = time.time() if now is None else now
+            found, errors, scanned_roots, root_errors = [], [], set(), {}
+            libraries = self.libraries()
+            for root, media_type, prefix in libraries:
+                try:
+                    if not root.is_dir():
+                        raise TagError(str(root) + " is missing.")
+                    items, failures = (scan_tv if media_type == "tv" else scan_movies)(root, prefix)
+                    found.extend(items)
+                    errors.extend(failures)
+                    root_errors[str(root)] = "; ".join(failures) or None
+                    if not failures:
+                        scanned_roots.add(str(root))
+                except (OSError, TagError):
+                    message = str(root) + " is unavailable. Check its volume and permissions."
+                    errors.append(message)
+                    root_errors[str(root)] = message
+            self.library_errors = root_errors
+            watched = {str(root) for root, _, _ in libraries}
+            with self.lock:
+                stored = {m["id"]: m for m in self._all()}
+                seen = set()
+                for entry in found:
+                    seen.add(entry["id"])
+                    movie = stored.get(entry["id"])
+                    changed = movie is None or movie.get("fingerprint") != entry["fingerprint"]
+                    if movie is None:
+                        movie = {"id": entry["id"], "attempts": 0, "next_retry": 0, "match_source": None}
+                    movie.update(entry, active=True)
+                    if changed:
+                        movie.update(stable_since=now, attempts=0, next_retry=0, candidates=[], candidates_at=0, fanart_options=None, fanart_options_at=0,
+                                     fill_next=0, fill_attempts=0, fill_misses=0)
+                        if not movie.get("override"):
+                            movie["movie_id"] = (entry.get("tvdb_id") if entry["media_type"] == "tv" else entry.get("tmdb_id") or entry.get("imdb_id"))
+                            movie["match_source"] = entry.get("source") if movie["movie_id"] else None
+                        if movie.get("status") != "fetching":
+                            movie.update(status="present" if entry["has_logo"] else "waiting", message="" if entry["has_logo"] else "Waiting for the folder to settle.")
+                    if movie.get("status") not in {"queued", "fetching"}:
+                        if entry["has_logo"]:
+                            movie.update(status="present", message="")
+                        elif now - movie.get("stable_since", now) < self.settle:
+                            movie.update(status="waiting", message="Waiting for the folder to settle.")
+                        elif movie.get("status") != "needs_match" and now >= movie.get("next_retry", 0):
+                            movie.update(status="queued" if self.automatic else "missing", message="Queued for a logo." if self.automatic else "", job={"replace": False})
+                    self._save(movie)
+                # Preserve records for absent titles; a failed subtree scan must not hide them.
+                # Titles from a folder that is no longer watched are hidden (their history stays).
+                for movie in stored.values():
+                    if movie["id"] in seen or not movie.get("active", True):
+                        continue
+                    root = self.item_root(movie)
+                    if str(root) not in watched or str(root) in scanned_roots:
+                        movie["active"] = False
+                        self._save(movie)
+                self.last_scan = now
+                self.scan_error = "; ".join(errors) if errors else None
+            self.wake.set()
+        except (OSError, TagError) as exc:
+            self.scan_error = str(exc) if isinstance(exc, TagError) else "The media library is unavailable. Check the volume and its permissions."
+            self.last_scan = now
+        finally:
+            self.scan_lock.release()
+
+    def library(self):
+        with self.lock:
+            movies = [m for m in self._all() if m.get("active", True)]
+        movies.sort(key=lambda m: (normalized(m["title"]), m.get("year") or 0))
+        fields = ("id", "media_type", "title", "year", "folder", "has_logo", "logo_version", "status", "message", "match_source", "movie_id",
+                  "has_fanart", "fanart_version", "has_poster", "poster_version", "has_banner", "banner_version", "added",
+                  "missing_season_posters", "missing_thumbs", "has_nfo", "missing_episode_nfos",
+                  "filling", "fill_message", "fill_checked")
+        public = [{key: m.get(key) for key in fields} for m in movies]
+        for item in public:
+            item["has_fanart"] = bool(item.get("has_fanart"))
+            item["fanart_size"] = self.fanart_size(item) if item["has_fanart"] else None
+        present = sum(bool(m["has_logo"]) for m in movies)
+        libraries = self.libraries()
+        health = self.library_health(libraries)
+        return {"movies": public, "counts": {"total": len(movies), "present": present, "missing": len(movies)-present},
+                "monitor": {"enabled": not self.stop_event.is_set(), "last_scan": self.last_scan, "interval_seconds": self.interval,
+                            "root": " · ".join(str(path) for path, _, _ in libraries), "roots": {"movie": str(self.root), "tv": str(self.tv_root) if self.tv_root else None},
+                            "libraries": [{"path": str(path), "type": media_type} for path, media_type, _ in libraries], "error": self.scan_error, "health": health},
+                "busy": any(m["status"] in {"queued", "fetching"} for m in movies), "version": VERSION}
+
+    def library_health(self, libraries):
+        """Green/red light per library type for the header buttons."""
+        names = {"movie": "Movies", "tv": "TV Shows"}
+        result = {}
+        for media_type, name in names.items():
+            roots = [str(path) for path, kind, _ in libraries if kind == media_type]
+            if not roots:
+                result[media_type] = {"state": "error", "message": f"No folder is set as {name}. Add one in Settings."}
+            elif self.stop_event.is_set():
+                result[media_type] = {"state": "error", "message": "Folder monitoring is paused."}
+            elif any(root not in self.library_errors for root in roots):
+                result[media_type] = {"state": "checking", "message": f"Checking your {name.lower()} folders…"}
+            else:
+                problems = [self.library_errors[root] for root in roots if self.library_errors[root]]
+                result[media_type] = ({"state": "error", "message": " ".join(problems)} if problems else
+                                      {"state": "ok", "message": f"Watching {' · '.join(roots)}"})
+        return result
+
+    def item_root(self, movie):
+        return Path(movie.get("root") or (self.tv_root if movie.get("media_type") == "tv" else self.root))
+
+    def media_root(self, movie):
+        root = self.item_root(movie)
+        if not any(root == path for path, _, _ in self.libraries()):
+            raise TagError("This title's folder is no longer watched. Check Settings.", 409)
+        return root
+
+    def fanart_size(self, movie):
+        key = (movie["id"], movie.get("fanart_version"))
+        if key not in self.fanart_sizes:
+            size = None
+            try:
+                root = self.media_root(self.get(movie["id"]) if "root" not in movie else movie)
+                path = safe_directory(root, root / movie["folder"]) / FANART_NAME
+                if path.is_file() and not path.is_symlink():
+                    with path.open("rb") as handle:
+                        size = list(jpeg_dimensions(handle.read(2 * 1024 * 1024), complete=False))
+            except (OSError, TagError, struct.error):
+                size = None
+            self.fanart_sizes[key] = size
+        return self.fanart_sizes[key]
+
+    # ----- Pictures: title, season and episode artwork -----
+    def show_dir(self, movie):
+        root = self.media_root(movie)
+        return root, safe_directory(root, root / movie["folder"])
+
+    def episode_file(self, movie, episode):
+        """The episode video named by its path inside the show folder (as the episode list gives it)."""
+        root, show = self.show_dir(movie)
+        relative = Path(str(episode or ""))
+        if not episode or relative.is_absolute() or any(part in {"", ".", ".."} or part.startswith((".", "@")) for part in relative.parts) or relative.suffix.lower() not in VIDEO_EXTENSIONS:
+            raise TagError("Choose an episode from the list.", 400)
+        safe_directory(root, (show / relative).parent)
+        path = show / relative
+        if path.is_symlink() or not path.is_file():
+            raise TagError("That episode file is not in the show folder any more.", 404)
+        return root, show, path
+
+    def season_art_name(self, show, season, suffix):
+        """seasonNN-poster.jpg / season-specials-banner.jpg in the show folder (Kodi and Sonarr names); an existing file keeps its name."""
+        for entry in show.iterdir():
+            match = re.fullmatch(r"(?i)season(?:(\d{1,4})|-(specials))-(poster|banner)\.jpg", entry.name)
+            if match and match.group(3).lower() == suffix and (0 if match.group(2) else int(match.group(1))) == season:
+                if not entry.is_symlink():
+                    return entry.name
+        return "season-specials-" + suffix + ".jpg" if season == 0 else "season%02d-%s.jpg" % (season, suffix)
+
+    def art_target(self, movie, kind, season=None, episode=None):
+        """(library root, folder relative to it, file name) for one picture."""
+        spec = ART_KINDS.get(kind)
+        tv = movie.get("media_type") == "tv"
+        if not spec or (spec.get("tv_only") or spec["level"] != "title") and not tv:
+            raise TagError("Unknown picture.", 400)
+        if spec["level"] == "title":
+            return self.media_root(movie), movie["folder"], spec["file"]
+        if spec["level"] == "season":
+            if isinstance(season, bool) or not str(season).isdigit() or int(season) > 9999:
+                raise TagError("Choose a season.", 400)
+            root, show = self.show_dir(movie)
+            return root, movie["folder"], self.season_art_name(show, int(season), spec["suffix"])
+        root, show, path = self.episode_file(movie, episode)
+        return root, str(path.parent.relative_to(root)), path.stem + "-thumb.jpg"
+
+    def art_label(self, kind, season=None, episode=None):
+        if ART_KINDS[kind]["level"] == "season":
+            return kind + "-s" + str(season)
+        if ART_KINDS[kind]["level"] == "episode":
+            return "thumb-" + hashlib.sha256(str(episode).encode()).hexdigest()[:10]
+        return kind
+
+    def read_art(self, movie, kind, season=None, episode=None):
+        root, folder, name = self.art_target(movie, kind, season, episode)
+        directory_fd = open_movie_directory(root, safe_directory(root, root / folder))
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise TagError("The picture is unavailable.", 404)
+                data = source.read(MAX_FANART_BYTES + 1)
+            if len(data) > MAX_FANART_BYTES:
+                raise TagError("The picture is too large to preview.", 413)
+            return data
+        except FileNotFoundError:
+            raise TagError("There is no " + name + " yet.", 404)
+        finally:
+            os.close(directory_fd)
+
+    def read_fanart(self, movie):
+        return self.read_art(movie, "fanart")
+
+    def art_version(self, movie, kind, season=None, episode=None):
+        root, folder, name = self.art_target(movie, kind, season, episode)
+        return file_version(root / folder / name)
+
+    def art_size(self, movie, kind, season=None, episode=None):
+        try:
+            data = self.read_art(movie, kind, season, episode)
+            return list(jpeg_dimensions(data[:4 * 1024 * 1024], complete=False))
+        except (TagError, OSError, struct.error):
+            return None
+
+    def thumb_path(self, movie, kind="fanart", season=None, episode=None, version=None):
+        if kind == "fanart":
+            version = re.sub(r"[^0-9-]", "", str(movie.get("fanart_version") or "0"))[:48]
+            return self.data_dir / "thumbs" / (movie["id"] + "-" + version + ".jpg")
+        key = hashlib.sha256(self.art_label(kind, season, episode).encode()).hexdigest()[:10]
+        return self.data_dir / "thumbs" / (movie["id"] + "-" + key + "-" + re.sub(r"[^0-9-]", "", str(version or "0"))[:48] + ".jpg")
+
+    def art_thumb(self, movie, kind="fanart", season=None, episode=None):
+        """Cached small JPEG of a picture; rebuilt when the file changes."""
+        if kind == "fanart":
+            if not movie.get("has_fanart"):
+                raise TagError("This title has no fanart.jpg.", 404)
+            path = self.thumb_path(movie)
+            stale = lambda old: re.fullmatch(re.escape(movie["id"]) + r"-\d+-\d+\.jpg", old.name)
+        else:
+            version = self.art_version(movie, kind, season, episode)
+            if not version:
+                raise TagError("There is no picture yet.", 404)
+            path = self.thumb_path(movie, kind, season, episode, version)
+            prefix = path.name.rsplit("-", 2)[0] + "-"
+            stale = lambda old: old.name.startswith(prefix)
+        with contextlib.suppress(FileNotFoundError):
+            return path.read_bytes()
+        with self.thumb_lock:  # one decode at a time keeps memory low on small servers
+            with contextlib.suppress(FileNotFoundError):
+                return path.read_bytes()
+            data = make_thumbnail(self.read_art(movie, kind, season, episode), ART_KINDS[kind]["thumb"])
+            temporary = path.with_name("." + path.name + "." + uuid.uuid4().hex + ".tmp")
+            temporary.write_bytes(data)
+            os.replace(temporary, path)
+            for old in path.parent.glob(movie["id"] + "-*.jpg"):  # earlier versions are only a cache
+                if old != path and stale(old):
+                    with contextlib.suppress(OSError):
+                        old.unlink()
+            return data
+
+    def fanart_thumb(self, movie):
+        return self.art_thumb(movie, "fanart")
+
+    def warm_thumbnail(self):
+        """Make one missing list thumbnail (fanart or poster) in the background; True if one was made."""
+        with self.lock:
+            movies = [m for m in self._all() if m.get("active", True)]
+        for movie in movies:
+            for kind in ("fanart", "poster"):
+                if not movie.get("has_" + kind):
+                    continue
+                path = self.thumb_path(movie) if kind == "fanart" else self.thumb_path(movie, kind, version=movie.get("poster_version"))
+                if path.exists():
+                    continue
+                try:
+                    self.art_thumb(movie, kind)
+                except (TagError, OSError):
+                    continue
+                return True
+        return False
+
+    def episode_number(self, movie, episode):
+        """(season, episode) from the episode's NFO, else from its file name."""
+        root, show, path = self.episode_file(movie, episode)
+        nfo = path.with_suffix(".nfo")
+        with contextlib.suppress(OSError, TagError):
+            info = nfo_summary(nfo)
+            if info.get("season") is not None and info.get("episode") is not None:
+                return info["season"], info["episode"]
+        numbers = episode_numbers(path.name)
+        if numbers[0] is None:
+            raise TagError("Tag can't tell which episode this is. Add its season and episode number in Info.", 404)
+        return numbers
+
+    def art_options(self, movie_id, kind, season=None, episode=None, refresh=False):
+        movie = self.get(movie_id)
+        self.art_target(movie, kind, season, episode)  # validates the request
+        spec, media_type = ART_KINDS[kind], movie.get("media_type", "movie")
+        cache_key = (movie_id, kind, str(season), str(episode), movie.get("override"))
+        cached = self.art_cache.get(cache_key)
+        if not refresh and cached and time.time() - cached[0] < 3600:
+            return cached[1]
+        identity, source = self.resolve(movie)
+        hint = None if movie.get("override") else movie.get("tmdb_id")
+        level, lookups = spec["level"], []
+        if level == "episode":
+            numbers = self.episode_number(movie, episode)
+            def tvdb_episode():
+                episodes = self.services.tvdb_season(identity, numbers[0]).get("episodes") or []
+                match = [e for e in episodes if isinstance(e, dict) and number(e.get("number"), -1) == numbers[1]]
+                url = image_url(match[0].get("image"), {"artworks.thetvdb.com"}) if match else None
+                return [{"id": "tvdb-episode-" + str(number(match[0].get("id"))), "source": "TheTVDB", "url": url, "preview": url, "width": 0, "height": 0, "likes": 0, "lang": ""}] if url else []
+            lookups = [("TMDB", lambda: art_images_tmdb(self.services.tmdb_images(identity, media_type, hint, numbers[0], numbers[1]), "stills")),
+                       ("TheTVDB", tvdb_episode)]
+        else:
+            season_arg = int(season) if level == "season" else None
+            if spec["fanart"].get(media_type):
+                lookups.append(("fanart.tv", lambda: art_images_fanart_tv(self.services.fanart_payload(identity, media_type), spec["fanart"][media_type], spec["default"], season_arg)))
+            if spec["tmdb"]:
+                lookups.append(("TMDB", lambda: art_images_tmdb(self.services.tmdb_images(identity, media_type, hint, season_arg), spec["tmdb"])))
+            if media_type == "tv" and spec["tvdb"]:
+                if level == "season":
+                    lookups.append(("TheTVDB", lambda: art_images_tvdb(self.services.tvdb_season(identity, season_arg).get("artwork"), spec["tvdb"])))
+                else:
+                    lookups.append(("TheTVDB", lambda: art_images_tvdb(self.services.tvdb_series_artworks(identity), spec["tvdb"])))
+        candidates, sources, transient = [], {}, False
+        for name, lookup in lookups:
+            try:
+                found = lookup()
+                candidates.extend(found)
+                sources[name] = {"count": len(found)}
+            except TagError as exc:
+                transient = transient or exc.status != 404  # never keep a missing key or outage
+                sources[name] = {"count": 0, "error": "" if exc.status == 404 else str(exc)}
+        result = {"candidates": sort_art(candidates, kind), "sources": sources}
+        with self.lock:
+            current = self.get(movie_id)
+            if current.get("override") == movie.get("override") and (current.get("movie_id"), current.get("match_source")) != (identity, source):
+                current.update(movie_id=identity, match_source=source)
+                self._save(current)
+        if not transient:
+            if len(self.art_cache) > 500:
+                self.art_cache.clear()
+            self.art_cache[cache_key] = (time.time(), result)
+        return result
+
+    def save_art(self, movie_id, kind, data, season=None, episode=None):
+        with self.lock:
+            movie = self.get(movie_id)
+            root, folder, name = self.art_target(movie, kind, season, episode)
+            size = install_jpeg(root, folder, name, self.data_dir, movie["id"], data, self.art_label(kind, season, episode))
+            if ART_KINDS[kind]["level"] == "title":
+                movie.update(fanart_state(safe_directory(root, root / movie["folder"]), movie.get("media_type", "movie")))
+                self._save(movie)
+        return {"width": size[0], "height": size[1], "file": name}
+
+    def use_art(self, movie_id, kind, candidate_id, season=None, episode=None):
+        options = self.art_options(movie_id, kind, season, episode)["candidates"]
+        choice = next((c for c in options if c["id"] == str(candidate_id)), None)
+        if not choice:
+            raise TagError("Choose a current picture first.", 400)
+        return self.save_art(movie_id, kind, self.services.download_fanart(choice["url"]), season, episode)
+
+    def fanart_options(self, movie_id, refresh=False):
+        return self.art_options(movie_id, "fanart", refresh=refresh)
+
+    def save_fanart(self, movie_id, data):
+        result = self.save_art(movie_id, "fanart", data)
+        return {"width": result["width"], "height": result["height"]}
+
+    def use_fanart(self, movie_id, candidate_id):
+        result = self.use_art(movie_id, "fanart", candidate_id)
+        return {"width": result["width"], "height": result["height"]}
+
+    # ----- Seasons and episodes -----
+    def season_dirs(self, show):
+        """{season number: [season folders]} plus videos directly in the show folder grouped by their SxxEyy."""
+        folders = {}
+        for entry in sorted(show.iterdir(), key=lambda p: p.name.casefold()):
+            if entry.name.startswith((".", "@")) or entry.is_symlink() or not entry.is_dir():
+                continue
+            number_ = season_number(entry.name)
+            if number_ is not None:
+                folders.setdefault(number_, []).append(entry)
+        return folders
+
+    def season_videos(self, show, folders, season):
+        videos = []
+        for folder in folders.get(season, []):
+            videos += [p for p in folder.iterdir() if p.suffix.lower() in VIDEO_EXTENSIONS and p.is_file() and not p.is_symlink() and not p.name.startswith((".", "@"))]
+        videos += [p for p in show.iterdir() if p.suffix.lower() in VIDEO_EXTENSIONS and p.is_file() and not p.is_symlink() and episode_numbers(p.name)[0] == season]
+        return sorted(videos, key=lambda p: (episode_numbers(p.name)[1] or 0, p.name.casefold()))
+
+    def seasons(self, movie_id):
+        movie = self.get(movie_id)
+        if movie.get("media_type") != "tv":
+            raise TagError("Only TV shows have seasons.", 400)
+        root, show = self.show_dir(movie)
+        folders = self.season_dirs(show)
+        numbers = set(folders)
+        numbers |= {episode_numbers(p.name)[0] for p in show.iterdir() if p.suffix.lower() in VIDEO_EXTENSIONS and episode_numbers(p.name)[0] is not None}
+        for entry in show.iterdir():
+            match = re.fullmatch(r"(?i)season(?:(\d{1,4})|-(specials))-(?:poster|banner)\.jpg", entry.name)
+            if match:
+                numbers.add(0 if match.group(2) else int(match.group(1)))
+        result = []
+        for season in sorted(numbers, key=lambda n: (n == 0, n)):
+            item = {"season": season, "label": "Specials" if season == 0 else "Season " + str(season),
+                    "folder": str(folders[season][0].relative_to(show)) if season in folders else None,
+                    "episodes": len(self.season_videos(show, folders, season)),
+                    "has_nfo": bool(season in folders and file_version(folders[season][0] / "season.nfo"))}
+            for kind in ("season-poster", "season-banner"):
+                version = file_version(show / self.season_art_name(show, season, ART_KINDS[kind]["suffix"]))
+                item["has_" + kind.split("-")[1]], item[kind.split("-")[1] + "_version"] = version is not None, version or "0"
+            result.append(item)
+        return {"title": movie["title"], "seasons": result}
+
+    def episodes(self, movie_id, season):
+        movie = self.get(movie_id)
+        if movie.get("media_type") != "tv" or isinstance(season, bool) or not str(season).isdigit():
+            raise TagError("Choose a season.", 400)
+        season = int(season)
+        root, show = self.show_dir(movie)
+        result = []
+        for video in self.season_videos(show, self.season_dirs(show), season):
+            info = {}
+            with contextlib.suppress(OSError, TagError):
+                info = nfo_summary(video.with_suffix(".nfo"))
+            numbers = episode_numbers(video.name)
+            fallback = re.sub(r"(?i)^.*?\bS\d{1,3}[ ._-]?E\d{1,4}(?:-?E\d{1,4})*[ ._-]*(?:-[ ._]*)?", "", video.stem)
+            fallback = re.sub(r"(?i)[ ._]+(?:WEB[- ]?DL|WEBRip|Blu-?ray|HDTV|SDTV|DVD|Remux|Raw-HD|Bluray)\b.*$|[ ._]+(?:480|576|720|1080|2160)p\b.*$", "", fallback).strip(" -._") or video.stem
+            thumb = file_version(video.with_name(video.stem + "-thumb.jpg"))
+            result.append({"path": str(video.relative_to(show)), "file": video.name, "title": info.get("title") or fallback,
+                           "season": info.get("season", numbers[0]), "episode": info.get("episode", numbers[1]), "aired": info.get("aired"),
+                           "has_nfo": bool(file_version(video.with_suffix(".nfo"))), "has_thumb": thumb is not None, "thumb_version": thumb or "0"})
+        return {"title": movie["title"], "season": season, "label": "Specials" if season == 0 else "Season " + str(season), "episodes": result}
+
+    # ----- NFO files -----
+    def nfo_target(self, movie, level, season=None, episode=None, file=None):
+        """(root, folder relative to root, chosen file name, root element, existing NFO names to choose from)."""
+        tv = movie.get("media_type") == "tv"
+        root, show = self.show_dir(movie)
+        if level == "title":
+            if tv:
+                return root, movie["folder"], "tvshow.nfo", "tvshow", ["tvshow.nfo"]
+            videos = sorted((p for p in show.iterdir() if p.suffix.lower() in VIDEO_EXTENSIONS and p.is_file() and not p.is_symlink()), key=lambda p: -p.stat().st_size)
+            names = ["movie.nfo"] + [p.stem + ".nfo" for p in videos]
+            existing = [name for name in dict.fromkeys(names) if file_version(show / name)]
+            choice = file if file in existing else (existing[0] if existing else "movie.nfo")
+            return root, movie["folder"], choice, "movie", existing or ["movie.nfo"]
+        if not tv:
+            raise TagError("Only TV shows have seasons and episodes.", 400)
+        if level == "season":
+            if isinstance(season, bool) or not str(season).isdigit():
+                raise TagError("Choose a season.", 400)
+            folders = self.season_dirs(show).get(int(season))
+            if not folders:
+                raise TagError("This season has no folder, so it can't have a season.nfo.", 409)
+            return root, str(folders[0].relative_to(root)), "season.nfo", "season", ["season.nfo"]
+        if level == "episode":
+            root, show, path = self.episode_file(movie, episode)
+            return root, str(path.parent.relative_to(root)), path.stem + ".nfo", "episodedetails", [path.stem + ".nfo"]
+        raise TagError("Unknown NFO.", 400)
+
+    def read_nfo_file(self, root, folder, name):
+        directory_fd = open_movie_directory(root, safe_directory(root, root / folder))
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise TagError(name + " is not a regular file.", 409)
+                data = source.read(MAX_NFO_BYTES + 1)
+            if len(data) > MAX_NFO_BYTES:
+                raise TagError(name + " is too large to edit.", 413)
+            return data.decode("utf-8-sig", errors="replace")
+        except FileNotFoundError:
+            return None
+        finally:
+            os.close(directory_fd)
+
+    def nfo(self, movie_id, level, season=None, episode=None, file=None):
+        movie = self.get(movie_id)
+        root, folder, name, tag, files = self.nfo_target(movie, level, season, episode, file)
+        text = self.read_nfo_file(root, folder, name)
+        fields, editable = {}, True
+        if text is not None:
+            try:
+                fields = nfo_fields(text, tag)
+            except TagError:
+                editable = False  # damaged or unusual: only the XML editor
+        lookup = ("TheTVDB" if movie.get("media_type") == "tv" else "TMDB")
+        return {"file": name, "files": files, "exists": text is not None, "root": tag, "fields": fields, "field_names": NFO_FIELDS[tag],
+                "xml": text if text is not None else "", "editable": editable, "lookup": lookup, "title": movie["title"]}
+
+    def save_nfo(self, movie_id, level, body, season=None, episode=None, file=None):
+        movie = self.get(movie_id)
+        root, folder, name, tag, _ = self.nfo_target(movie, level, season, episode, file)
+        if "xml" in body:
+            if not isinstance(body["xml"], str):
+                raise TagError("The NFO text must be a string.")
+            text = body["xml"]
+            nfo_document(text, tag)  # validates
+        else:
+            if not isinstance(body.get("fields"), dict):
+                raise TagError("Nothing to save.")
+            text = update_nfo(self.read_nfo_file(root, folder, name), tag, body["fields"])
+        data = text.encode("utf-8")
+        if len(data) > MAX_NFO_BYTES:
+            raise TagError("The NFO is larger than 2 MB.", 413)
+        with self.lock:
+            install_file(root, folder, name, self.data_dir, movie["id"], data, "nfo-" + ("episode-" + hashlib.sha256(str(episode).encode()).hexdigest()[:10] if level == "episode" else level + (str(season) if level == "season" else "")))
+        if level == "title":
+            self.rescan.set()  # the title's IDs may have changed
+        return {"ok": True, "file": name, **{k: v for k, v in self.nfo(movie_id, level, season, episode, name).items() if k in {"fields", "xml", "exists"}}}
+
+    def nfo_lookup(self, movie_id, level, season=None, episode=None):
+        """Field values from TMDB (movies) or TheTVDB (shows, seasons, episodes) to fill the NFO form."""
+        movie = self.get(movie_id)
+        identity, _ = self.resolve(movie)
+        services = self.services
+        if movie.get("media_type") != "tv":
+            data = services.tmdb_details(identity, None if movie.get("override") else movie.get("tmdb_id"))
+            crew = (data.get("credits") or {}).get("crew") or []
+            certification = ""
+            for country in (data.get("release_dates") or {}).get("results") or []:
+                if country.get("iso_3166_1") == "US":
+                    certification = next((r.get("certification") for r in country.get("release_dates") or [] if r.get("certification")), "")
+            names = lambda items: [str(i.get("name")) for i in items or [] if isinstance(i, dict) and i.get("name")]
+            return {"source": "TMDB", "fields": {
+                "title": data.get("title"), "originaltitle": data.get("original_title"), "year": str(data.get("release_date") or "")[:4],
+                "premiered": data.get("release_date"), "tagline": data.get("tagline"), "plot": data.get("overview"),
+                "runtime": str(data.get("runtime") or ""), "mpaa": certification, "genre[]": names(data.get("genres")),
+                "studio[]": names(data.get("production_companies"))[:3], "country[]": names(data.get("production_countries")),
+                "director[]": list(dict.fromkeys(c.get("name") for c in crew if c.get("job") == "Director" and c.get("name"))),
+                "credits[]": list(dict.fromkeys(c.get("name") for c in crew if c.get("department") == "Writing" and c.get("name")))[:4],
+                "uniqueid:tmdb": str(data.get("id") or ""), "uniqueid:imdb": data.get("imdb_id") or ""}}
+        if level == "title":
+            data = services.tvdb_series(identity)
+            text = services.tvdb_translation("series", identity)
+            remote = {str(r.get("sourceName")): str(r.get("id")) for r in data.get("remoteIds") or [] if isinstance(r, dict)}
+            network = (data.get("originalNetwork") or {}).get("name") or (data.get("latestNetwork") or {}).get("name")
+            rating = next((r.get("name") for r in data.get("contentRatings") or [] if isinstance(r, dict) and r.get("country") == "usa"), "")
+            return {"source": "TheTVDB", "fields": {
+                "title": text.get("name") or data.get("name"), "year": str(data.get("year") or ""), "premiered": data.get("firstAired"),
+                "plot": text.get("overview") or data.get("overview"), "status": (data.get("status") or {}).get("name"), "mpaa": rating,
+                "studio[]": [network] if network else [], "genre[]": [g.get("name") for g in data.get("genres") or [] if isinstance(g, dict) and g.get("name")],
+                "uniqueid:tvdb": str(identity), "uniqueid:imdb": remote.get("IMDB", ""), "uniqueid:tmdb": remote.get("TheMovieDB.com", "")}}
+        if level == "season":
+            if isinstance(season, bool) or not str(season).isdigit():
+                raise TagError("Choose a season.", 400)
+            data = services.tvdb_season(identity, int(season))
+            text = services.tvdb_translation("seasons", data.get("id"))
+            aired = sorted(e.get("aired") for e in data.get("episodes") or [] if isinstance(e, dict) and e.get("aired"))
+            return {"source": "TheTVDB", "fields": {"title": text.get("name") or ("Specials" if int(season) == 0 else "Season " + str(int(season))),
+                                                     "seasonnumber": str(int(season)), "premiered": aired[0] if aired else "", "plot": text.get("overview") or ""}}
+        numbers = self.episode_number(movie, episode)
+        episodes = services.tvdb_season(identity, numbers[0]).get("episodes") or []
+        match = next((e for e in episodes if isinstance(e, dict) and number(e.get("number"), -1) == numbers[1]), None)
+        if not match:
+            raise TagError("TheTVDB has no S%02dE%02d for this show." % numbers, 404)
+        text = services.tvdb_translation("episodes", match.get("id"))
+        return {"source": "TheTVDB", "fields": {"title": text.get("name") or match.get("name"), "season": str(numbers[0]), "episode": str(numbers[1]),
+                                                 "aired": match.get("aired"), "plot": text.get("overview") or match.get("overview"),
+                                                 "runtime": str(match.get("runtime") or ""), "uniqueid:tvdb": str(match.get("id") or "")}}
+
+    def resolve(self, movie):
+        if movie.get("override"):
+            return movie["override"], "manual"
+        media_type = movie.get("media_type", "movie")
+        identifier = movie.get("tvdb_id") if media_type == "tv" else movie.get("tmdb_id") or movie.get("imdb_id")
+        if identifier:
+            return identifier, movie.get("source", "nfo")
+        if movie.get("movie_id"):
+            return movie["movie_id"], movie.get("match_source", "radarr")
+        items = self.services.radarr_movies(media_type)
+        id_field, public_id = ("tvdbId", "tvdb_id") if media_type == "tv" else ("tmdbId", "tmdb_id")
+        match_source = "sonarr" if media_type == "tv" else "radarr"
+        folder = movie["folder"].replace("\\", "/").rstrip("/")
+        paths = [item for item in items if str(item.get("path", "")).replace("\\", "/").rstrip("/").endswith("/" + folder)]
+        if not paths:
+            paths = [item for item in items if Path(str(item.get("path", ""))).name == Path(folder).name]
+        if len(paths) == 1 and number(paths[0].get(id_field)):
+            return number(paths[0][id_field]), match_source
+        match = select_match(movie, self.services.matches(movie))
+        if match:
+            return match[public_id], match_source
+        raise TagError("Choose the matching title or enter its " + ("TVDB" if media_type == "tv" else "TMDB") + " ID.", 422)
+
+    def candidates(self, movie_id, refresh=False):
+        movie = self.get(movie_id)
+        if not refresh and movie.get("candidates") and time.time() - movie.get("candidates_at", 0) < 3600:
+            return movie["candidates"]
+        identity, source = self.resolve(movie)
+        candidates = self.services.artwork(identity, movie.get("media_type", "movie"))
+        with self.lock:
+            current = self.get(movie_id)
+            if current["fingerprint"] != movie["fingerprint"] or current.get("override") != movie.get("override"):
+                raise TagError("The title changed. Please try again.", 409)
+            current.update(movie_id=identity, match_source=source, candidates=candidates, candidates_at=time.time())
+            self._save(current)
+        return candidates
+
+    def queue(self, movie_id, replace=False, candidate_id=None):
+        with self.lock:
+            movie = self.get(movie_id)
+            if movie.get("status") == "fetching":
+                raise TagError("This title is already being fetched.", 409)
+            if movie.get("has_logo") and not replace:
+                raise TagError("This title already has a logo. Use Replace to change it.", 409)
+            if candidate_id is not None:
+                candidate_id = str(candidate_id)
+                if not any(c["id"] == candidate_id for c in movie.get("candidates", [])):
+                    raise TagError("Choose a current artwork candidate first.", 400)
+            movie.update(status="queued", message="Queued for a logo.", job={"replace": bool(replace), "candidate_id": candidate_id}, next_retry=0)
+            self._save(movie)
+        self.wake.set()
+
+    def match(self, movie_id, tmdb_id):
+        if isinstance(tmdb_id, bool) or not str(tmdb_id).isdigit() or not 0 < int(tmdb_id) <= 2_147_483_647:
+            raise TagError("Enter a valid numeric metadata ID.")
+        with self.lock:
+            movie = self.get(movie_id)
+            if movie.get("status") == "fetching":
+                raise TagError("Wait for the current download before changing the match.", 409)
+            movie.update(override=int(tmdb_id), movie_id=int(tmdb_id), match_source="manual", candidates=[], candidates_at=0, fanart_options=None, fanart_options_at=0, attempts=0, next_retry=0)
+            if not movie.get("has_logo"):
+                movie.update(status="queued", message="Movie matched. Queued for a logo.", job={"replace": False})
+            else:
+                movie.update(status="present", message="Movie match saved. Use Replace to change its logo.")
+            self._save(movie)
+        self.wake.set()
+
+    def process_one(self):
+        with self.lock:
+            jobs = [m for m in self._all() if m.get("active", True) and m.get("status") == "queued"]
+            if not jobs:
+                return False
+            movie = jobs[0]
+            movie.update(status="fetching", message="Finding the best logo…")
+            self._save(movie)
+        try:
+            candidates = self.candidates(movie["id"])
+            job = movie.get("job", {})
+            choice = next((c for c in candidates if c["id"] == job.get("candidate_id")), None) if job.get("candidate_id") else next((c for c in candidates if c["recommended"]), None)
+            if not choice:
+                raise TagError("No English or language-free logo is available. You can choose another language manually." if candidates else "No clear logo is available on fanart.tv yet.", 404)
+            data = self.services.download(choice["url"])
+            with self.lock:
+                current = self.get(movie["id"])
+                if current["fingerprint"] != movie["fingerprint"] or current.get("override") != movie.get("override"):
+                    current.update(status="waiting", message="The folder changed. Waiting for it to settle.")
+                    self._save(current)
+                    return True
+                media_root = self.media_root(current)
+                install_logo(media_root, current["folder"], self.data_dir, current["id"], data, job.get("replace", False))
+                logo = safe_directory(media_root, media_root / current["folder"]) / "clearlogo.png"
+                current.update(status="present", message="", has_logo=True, logo_version=str(logo.stat().st_mtime_ns), attempts=0, next_retry=0, job={})
+                self._save(current)
+        except Exception as exc:
+            if not isinstance(exc, (TagError, OSError)):
+                LOG.error("Download failed with %s", type(exc).__name__)
+            error = exc if isinstance(exc, TagError) else TagError("Could not complete the download. Check service connectivity, folder permissions, and available space.", 503)
+            with self.lock:
+                current = self.get(movie["id"])
+                attempts = current.get("attempts", 0) + 1
+                current.update(status="needs_match" if error.status == 422 else "no_logo" if error.status == 404 else "error",
+                               message=str(error), attempts=attempts, next_retry=time.time()+retry_delay(attempts, error))
+                self._save(current)
+        return True
+
+    def fetch_missing(self, media_type=None):
+        count = 0
+        for movie in self.library()["movies"]:
+            if (media_type is None or movie["media_type"] == media_type) and not movie["has_logo"] and movie["status"] not in {"fetching", "queued", "needs_match", "waiting"}:
+                self.queue(movie["id"])
+                count += 1
+        return count
+
+    # ----- Filling in missing items (1.5.0): Tag collects every NFO and picture a media player needs -----
+    # Only files that don't exist are created; nothing is ever replaced, so the owner's own edits are safe.
+    # Unavailable items back off (1.5.1): daily for a week, then weekly for about a month, then monthly.
+    # A changed folder (a new episode) or Fill in missing items checks again at once.
+    FILL_RETRY = 24 * 3600
+
+    @staticmethod
+    def fill_backoff(misses):
+        """(seconds until the next look, words for the row) after `misses` passes in a row that found items unavailable."""
+        if misses <= 7:
+            return 24 * 3600, "tomorrow"
+        if misses <= 11:
+            return 7 * 24 * 3600, "in a week"
+        return 30 * 24 * 3600, "in a month"
+
+    def fill_needed(self, movie):
+        tv = movie.get("media_type") == "tv"
+        return (not movie.get("has_nfo") or not movie.get("has_poster") or not movie.get("has_fanart") or
+                (tv and (not movie.get("has_banner") or bool(movie.get("missing_season_posters")) or bool(movie.get("missing_thumbs"))
+                         or bool(movie.get("missing_episode_nfos")))))
+
+    def auto_art(self, movie_id, kind, season=None, episode=None):
+        """Save the best available picture if the file is still missing. True = saved, False = none available, "exists"."""
+        movie = self.get(movie_id)
+        root, folder, name = self.art_target(movie, kind, season, episode)
+        if file_version(root / folder / name):
+            return "exists"
+        options = self.art_options(movie_id, kind, season, episode)
+        if not options["candidates"]:
+            problems = [source["error"] for source in options["sources"].values() if source.get("error")]
+            if problems and len(problems) == len(options["sources"]):
+                raise TagError(problems[0], 503)
+            return False
+        data = self.services.download_fanart(options["candidates"][0]["url"])
+        with self.lock:
+            if file_version(root / folder / name):
+                return "exists"
+            self.save_art(movie_id, kind, data, season, episode)
+        return True
+
+    def auto_nfo(self, movie_id, level, season=None, episode=None):
+        """Write an NFO from TMDB/TheTVDB if there is none yet."""
+        movie = self.get(movie_id)
+        root, folder, name, tag, files = self.nfo_target(movie, level, season, episode)
+        if any(file_version(root / folder / existing) for existing in files):
+            return "exists"
+        fields = {key: (value if isinstance(value, list) else str(value)) for key, value in self.nfo_lookup(movie_id, level, season, episode)["fields"].items()
+                  if value not in (None, "", []) and key in NFO_FIELDS[tag]}
+        if not fields.get("title"):
+            return False
+        for key in list(fields):  # a provider value Tag's checks would refuse is left out, not fatal
+            try:
+                update_nfo(None, tag, {key: fields[key]})
+            except TagError:
+                fields.pop(key)
+        data = update_nfo(None, tag, fields).encode("utf-8")
+        with self.lock:
+            if any(file_version(root / folder / existing) for existing in files):
+                return "exists"
+            install_file(root, folder, name, self.data_dir, movie["id"], data, "nfo-auto")
+        return True
+
+    def fill(self, movie):
+        """Fill in everything missing for one title. Returns (filled, unavailable, problems)."""
+        movie_id, tv = movie["id"], movie.get("media_type") == "tv"
+        filled, unavailable, problems = [], [], []
+        def attempt(label, action, optional=False):
+            if self.stop_event.is_set():
+                return
+            try:
+                result = action()
+                if result == "exists":
+                    return
+                if result:
+                    filled.append(label)
+                elif not optional:
+                    unavailable.append(label)
+            except TagError as exc:
+                if exc.status == 422:
+                    raise
+                if exc.status == 404:
+                    if not optional:
+                        unavailable.append(label)
+                else:
+                    problems.append(str(exc))
+            except OSError:
+                problems.append("Tag couldn't write in the folder. Check its permissions.")
+        root, show = self.show_dir(movie)
+        attempt("NFO", lambda: self.auto_nfo(movie_id, "title"))
+        for kind in ("poster", "fanart") + (("banner",) if tv else ()):
+            if not file_version(show / ART_KINDS[kind]["file"]):
+                attempt(ART_KINDS[kind]["label"].lower(), lambda kind=kind: self.auto_art(movie_id, kind))
+        if tv:
+            folders = self.season_dirs(show)
+            numbers = set(folders) | {episode_numbers(p.name)[0] for p in show.iterdir()
+                                      if p.suffix.lower() in VIDEO_EXTENSIONS and episode_numbers(p.name)[0] is not None}
+            for season in sorted(numbers, key=lambda n: (n == 0, n)):
+                videos = self.season_videos(show, folders, season)
+                if not videos:
+                    continue
+                label = "Specials" if season == 0 else "Season %d" % season
+                if not file_version(show / self.season_art_name(show, season, "poster")):
+                    attempt(label + " poster", lambda season=season: self.auto_art(movie_id, "season-poster", season))
+                if not file_version(show / self.season_art_name(show, season, "banner")):
+                    attempt(label + " banner", lambda season=season: self.auto_art(movie_id, "season-banner", season), optional=True)
+                for video in videos:
+                    episode = str(video.relative_to(show))
+                    numbers_ = episode_numbers(video.name)
+                    name = "S%02dE%02d" % numbers_ if numbers_[0] is not None and numbers_[1] is not None else video.stem
+                    if not file_version(video.with_suffix(".nfo")):
+                        attempt(name + " NFO", lambda episode=episode: self.auto_nfo(movie_id, "episode", episode=episode))
+                    if not file_version(video.with_name(video.stem + "-thumb.jpg")):
+                        attempt(name + " picture", lambda episode=episode: self.auto_art(movie_id, "thumb", episode=episode))
+        return filled, unavailable, problems
+
+    def fill_one(self, now=None):
+        """The worker's second job: fill in one title that is missing something and is due."""
+        if not self.automatic:
+            return False
+        now = time.time() if now is None else now
+        with self.lock:
+            due = [m for m in self._all() if m.get("active", True) and now - m.get("stable_since", 0) >= self.settle and m.get("fill_next", 0) <= now and self.fill_needed(m)]
+            if not due:
+                return False
+            movie = min(due, key=lambda m: (m.get("fill_next", 0) > 0, -(m.get("added") or 0)))  # new arrivals first
+            movie.update(filling=True)
+            self._save(movie)
+        filled, unavailable, problems, wait = [], [], [], self.FILL_RETRY
+        misses = movie.get("fill_misses", 0)  # unchanged when a pass fails for another reason
+        try:
+            filled, unavailable, problems = self.fill(movie)
+            if problems:
+                wait = retry_delay(movie.get("fill_attempts", 0) + 1)
+                message = "Couldn't get everything: " + problems[0]
+            elif unavailable:
+                misses = 1 if filled else misses + 1
+                wait, when = self.fill_backoff(misses)
+                message = ("Not available yet: " + ", ".join(unavailable[:4]) + (" and %d more" % (len(unavailable) - 4) if len(unavailable) > 4 else "") +
+                           ". Tag checks again " + when + ".")
+            else:
+                misses, message = 0, ""
+        except TagError as exc:
+            message = str(exc) if exc.status == 422 else "Couldn't get everything: " + str(exc)
+            if exc.status != 422:
+                wait = retry_delay(movie.get("fill_attempts", 0) + 1)
+        except OSError:
+            message = "Tag couldn't read the folder. Check its permissions."
+            wait = retry_delay(movie.get("fill_attempts", 0) + 1)
+        with self.lock:
+            with contextlib.suppress(TagError):
+                current = self.get(movie["id"])
+                failed = bool(problems) or (message and not unavailable and not filled)
+                current.update(filling=False, fill_checked=now, fill_next=time.time() + wait, fill_message=message, fill_misses=misses,
+                               fill_attempts=(current.get("fill_attempts", 0) + 1) if failed and wait < self.FILL_RETRY else 0)
+                with contextlib.suppress(OSError, TagError):
+                    root = self.media_root(current)
+                    current.update(fanart_state(safe_directory(root, root / current["folder"]), current.get("media_type", "movie")))
+                self._save(current)
+        if filled:
+            LOG.info("Filled in %d item(s) for one title", len(filled))
+            self.rescan.set()  # recount what's missing
+        return True
+
+    def fill_now(self, media_type=None):
+        """Fill in missing items now instead of waiting for the daily retry (and fetch missing logos)."""
+        count = 0
+        with self.lock:
+            for movie in self._all():
+                if movie.get("active", True) and (media_type is None or movie.get("media_type", "movie") == media_type) and self.fill_needed(movie):
+                    movie.update(fill_next=0, fill_attempts=0)
+                    self._save(movie)
+                    count += 1
+        logos = self.fetch_missing(media_type)
+        self.wake.set()
+        return {"titles": count, "logos": logos}
+
+    def start(self):
+        def scanner():
+            while not self.stop_event.is_set():
+                self.scan()
+                self.rescan.wait(self.interval)  # Settings changes wake it at once
+                self.rescan.clear()
+        def worker():
+            while not self.stop_event.is_set():
+                try:
+                    if self.process_one():
+                        self.stop_event.wait(0.5)
+                        continue
+                    if self.fill_one():
+                        self.stop_event.wait(0.5)
+                        continue
+                    if self.warm_thumbnail():
+                        self.stop_event.wait(0.2)
+                        continue
+                except Exception:
+                    LOG.exception("Unexpected worker error")
+                self.wake.wait(1)
+                self.wake.clear()
+        for name, target in (("tag-scanner", scanner), ("tag-worker", worker)):
+            thread = threading.Thread(target=target, name=name, daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    def close(self):
+        self.stop_event.set()
+        self.wake.set()
+        self.rescan.set()
+        for thread in self.threads:
+            thread.join(timeout=65)
+        with self.lock:
+            self.db.close()
+
+
+def handler_for(app, static_dir=None):
+    static_dir = Path(static_dir or Path(__file__).parent / "static")
+    # Addresses (192.168.x.x, ::1…) and localhost always work. Host names must be listed in TAG_ALLOWED_HOSTS,
+    # which keeps web pages elsewhere from reaching Tag through DNS rebinding.
+    allowed_hosts = {host.strip().lower() for host in os.environ.get("TAG_ALLOWED_HOSTS", "").split(",") if host.strip()} | {"localhost"}
+    def host_allowed(host):
+        host = (host or "").lower()
+        if host in allowed_hosts:
+            return True
+        with contextlib.suppress(ValueError):
+            ipaddress.ip_address(host)
+            return True
+        return False
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "Tag/" + VERSION
+        def log_message(self, fmt, *args):
+            # Never log paths, query strings, request headers, keys, or movie names.
+            LOG.info("HTTP %s", getattr(self, "response_status", "request"))
+        def check_request(self, mutate=False):
+            host = urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname
+            if not host or not host_allowed(host):
+                raise TagError("This hostname is not allowed.", 403)
+            if mutate:
+                if self.headers.get("X-Tag-Request") != "1":
+                    raise TagError("Missing request protection header.", 403)
+                origin = self.headers.get("Origin")
+                if origin:
+                    parsed = urllib.parse.urlsplit(origin)
+                    if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != self.headers.get("Host", "").lower():
+                        raise TagError("Cross-origin requests are not allowed.", 403)
+        def respond(self, status_code, body, content_type="application/json; charset=utf-8", cache=False):
+            if not isinstance(body, bytes):
+                body = json.dumps(body).encode()
+            self.response_status = status_code
+            self.send_response(status_code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            # Fanart URLs carry the file version, so the browser may keep them.
+            self.send_header("Cache-Control", "private, max-age=86400" if cache else "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://assets.fanart.tv https://image.tmdb.org https://artworks.thetvdb.com data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            if self.command != "HEAD":
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self.wfile.write(body)
+        def query(self):
+            return {key: values[0] for key, values in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).items()}
+        def read_body(self, limit):
+            if self.headers.get("Transfer-Encoding"):
+                raise TagError("Chunked requests are not supported.")
+            size = number(self.headers.get("Content-Length"), 0)
+            if size < 0 or size > limit:
+                raise TagError("Request is too large.", 413)
+            data = bytearray()
+            while len(data) < size:
+                block = self.rfile.read(min(1024 * 1024, size - len(data)))
+                if not block:
+                    raise TagError("The upload was interrupted.")
+                data.extend(block)
+            return bytes(data)
+        def read_json(self, limit=8192):
+            try:
+                body = json.loads(self.read_body(limit) or b"{}")
+            except (ValueError, UnicodeDecodeError):
+                raise TagError("Request JSON is invalid.")
+            if not isinstance(body, dict):
+                raise TagError("Request must be a JSON object.")
+            return body
+        def dispatch(self, mutate=False):
+            self.check_request(mutate)
+            path = urllib.parse.urlsplit(self.path).path
+            q = self.query()
+            match = re.fullmatch(r"/api/movies/([a-f0-9]{24})/(logo|candidates|matches|fetch|match|fanart|fanart-thumb|fanart-options|fanart-upload|art|art-thumb|art-options|art-upload|seasons|episodes|nfo|nfo-lookup)", path)
+            where = lambda source: (source.get("season"), source.get("episode"))
+            if mutate and match and match[2] in {"fanart-upload", "art-upload"}:
+                if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "image/jpeg":
+                    raise TagError("Upload a JPEG image.", 415)
+                if number(self.headers.get("Content-Length"), -1) > MAX_FANART_BYTES:
+                    raise TagError("The image must be smaller than 40 MB.", 413)
+                data = self.read_body(MAX_FANART_BYTES)
+                if not data:
+                    raise TagError("The image must be smaller than 40 MB.", 413)
+                if match[2] == "fanart-upload":
+                    return self.respond(200, {"ok": True, **app.save_fanart(match[1], data)})
+                return self.respond(200, {"ok": True, **app.save_art(match[1], q.get("kind", ""), data, *where(q))})
+            if mutate:
+                if path == "/api/settings":
+                    return self.respond(200, app.save_settings(self.read_json(65536)))
+                if match and match[2] == "nfo":
+                    body = self.read_json(MAX_NFO_BYTES + 65536)
+                    return self.respond(200, app.save_nfo(match[1], body.get("level", "title"), body, body.get("season"), body.get("episode"), body.get("file")))
+                body = self.read_json()
+                if path == "/api/settings/check":
+                    return self.respond(200, {"keys": app.check_keys()})
+                if path == "/api/scan":
+                    app.scan()
+                    return self.respond(200, {"ok": True})
+                if path == "/api/fetch-missing":
+                    media_type = body.get("media_type")
+                    if media_type not in {None, "movie", "tv"}:
+                        raise TagError("Unknown media type.")
+                    return self.respond(202, {"queued": app.fetch_missing(media_type)})
+                if path == "/api/fill-missing":
+                    media_type = body.get("media_type")
+                    if media_type not in {None, "movie", "tv"}:
+                        raise TagError("Unknown media type.")
+                    return self.respond(202, app.fill_now(media_type))
+                if match and match[2] == "fetch":
+                    if not isinstance(body.get("replace", False), bool):
+                        raise TagError("Replace must be true or false.")
+                    app.queue(match[1], body.get("replace", False), body.get("candidate_id"))
+                    return self.respond(202, {"ok": True})
+                if match and match[2] == "fanart":
+                    return self.respond(200, {"ok": True, **app.use_fanart(match[1], body.get("candidate_id", ""))})
+                if match and match[2] == "art":
+                    return self.respond(200, {"ok": True, **app.use_art(match[1], str(body.get("kind", "")), body.get("candidate_id", ""), *where(body))})
+                if match and match[2] == "match":
+                    movie = app.get(match[1])
+                    app.match(match[1], body.get("tvdb_id" if movie.get("media_type") == "tv" else "tmdb_id", ""))
+                    return self.respond(202, {"ok": True})
+                raise TagError("Route not found.", 404)
+            if path == "/healthz":
+                return self.respond(200, {"ok": True, "version": VERSION})
+            if path == "/api/library":
+                return self.respond(200, app.library())
+            if path == "/api/settings":
+                return self.respond(200, app.public_settings())
+            if path == "/api/folders":
+                return self.respond(200, app.folders(q.get("path")))
+            if match:
+                movie = app.get(match[1])
+                if match[2] == "candidates":
+                    return self.respond(200, {"candidates": app.candidates(match[1]), "title": movie["title"]})
+                if match[2] == "matches":
+                    return self.respond(200, {"matches": app.services.matches(movie)})
+                if match[2] == "fanart-options":
+                    return self.respond(200, {**app.fanart_options(match[1], q.get("refresh") == "1"), "title": movie["title"], "current": app.fanart_size(movie) if movie.get("has_fanart") else None})
+                if match[2] == "fanart":
+                    return self.respond(200, app.read_fanart(movie), "image/jpeg", cache=True)
+                if match[2] == "fanart-thumb":
+                    return self.respond(200, app.fanart_thumb(movie), "image/jpeg", cache=True)
+                if match[2] == "art":
+                    return self.respond(200, app.read_art(movie, q.get("kind", ""), *where(q)), "image/jpeg", cache=True)
+                if match[2] == "art-thumb":
+                    return self.respond(200, app.art_thumb(movie, q.get("kind", ""), *where(q)), "image/jpeg", cache=True)
+                if match[2] == "art-options":
+                    kind = q.get("kind", "")
+                    result = app.art_options(match[1], kind, *where(q), refresh=q.get("refresh") == "1")
+                    return self.respond(200, {**result, "title": movie["title"], "current": app.art_size(movie, kind, *where(q)), "file": app.art_target(movie, kind, *where(q))[2]})
+                if match[2] == "seasons":
+                    return self.respond(200, app.seasons(match[1]))
+                if match[2] == "episodes":
+                    return self.respond(200, app.episodes(match[1], q.get("season", "")))
+                if match[2] == "nfo":
+                    return self.respond(200, app.nfo(match[1], q.get("level", "title"), *where(q), q.get("file")))
+                if match[2] == "nfo-lookup":
+                    return self.respond(200, app.nfo_lookup(match[1], q.get("level", "title"), *where(q)))
+                if match[2] == "logo":
+                    media_root = app.media_root(movie)
+                    directory = safe_directory(media_root, media_root / movie["folder"])
+                    directory_fd = open_movie_directory(media_root, directory)
+                    try:
+                        fd = os.open("clearlogo.png", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+                        with os.fdopen(fd, "rb") as source:
+                            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                                raise TagError("Logo is unavailable.", 404)
+                            data = source.read(MAX_IMAGE_BYTES+1)
+                        if len(data) > MAX_IMAGE_BYTES:
+                            raise TagError("Logo is too large to preview.", 413)
+                    finally:
+                        os.close(directory_fd)
+                    return self.respond(200, data, "image/png")
+            relative = "index.html" if path == "/" else path.removeprefix("/static/") if path.startswith("/static/") else path.lstrip("/")
+            if not re.fullmatch(r"[a-zA-Z0-9_./-]+", relative) or ".." in relative.split("/") or Path(relative).suffix not in {".html", ".js", ".css", ".svg", ".png", ".ico", ".webmanifest"}:
+                raise TagError("Route not found.", 404)
+            target = static_dir / relative
+            if target.is_symlink() or not target.is_file() or not target.resolve().is_relative_to(static_dir.resolve()):
+                raise TagError("Route not found.", 404)
+            return self.respond(200, target.read_bytes(), mimetypes.guess_type(target)[0] or "application/octet-stream")
+        def do_GET(self):
+            try:
+                self.dispatch()
+            except TagError as exc:
+                self.respond(exc.status, {"error": str(exc)})
+            except (OSError, ValueError):
+                self.respond(404, {"error": "The requested file is unavailable."})
+        def do_HEAD(self):
+            self.do_GET()
+        def do_POST(self):
+            try:
+                self.dispatch(True)
+            except TagError as exc:
+                self.respond(exc.status, {"error": str(exc)})
+            except (OSError, ValueError):
+                self.respond(503, {"error": "The operation could not be completed."})
+    return Handler
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    app = App()
+    server = http.server.ThreadingHTTPServer((os.environ.get("TAG_HOST", "0.0.0.0"), number(os.environ.get("TAG_PORT"), 8787)), handler_for(app))
+    server.daemon_threads = True
+    def shutdown(signum, frame):
+        app.stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    app.start()
+    LOG.info("Tag %s is listening on port %s", VERSION, server.server_port)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+        app.close()
+
+
+if __name__ == "__main__":
+    main()

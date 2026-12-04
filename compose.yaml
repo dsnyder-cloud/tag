@@ -1,0 +1,41 @@
+# Tag: fills in NFOs, clear logos, posters, fanart, banners, season posters and episode pictures.
+# 1. Change the two paths under "volumes" and the "user" line below.
+# 2. mkdir -p data      (Tag keeps its settings, backups and thumbnails there)
+# 3. docker compose up -d --build
+# 4. Open http://YOUR-SERVER-ADDRESS:8787 and add your API keys in Settings (the gear).
+services:
+  tag:
+    build: .
+    image: tag:local
+    container_name: tag
+    # The user and group that own your media folders. Run `id` on the server to see yours.
+    user: "1000:1000"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "8787:8787"
+    environment:
+      TAG_MEDIA_BASE: /media              # Settings can choose any folder inside this one
+      TAG_MOVIES_DIR: /media/Movies       # starting folders; change them later in Settings
+      TAG_TV_DIR: /media/TV Shows
+      TAG_DATA_DIR: /data
+      TAG_PORT: 8787
+      # Only if you open Tag by a host name instead of an address (addresses always work):
+      # TAG_ALLOWED_HOSTS: tag.home.arpa
+      # Optional: let Radarr and Sonarr identify folders. Without them Tag searches TMDB and TheTVDB.
+      # RADARR_URL: http://192.0.2.10:7878
+      # RADARR_API_KEY_FILE: /run/secrets/radarr_api_key
+      # SONARR_URL: http://192.0.2.10:8989
+      # SONARR_API_KEY_FILE: /run/secrets/sonarr_api_key
+    volumes:
+      - /path/to/your/media:/media        # the folder that holds your Movies and TV Shows folders
+      - ./data:/data
+      # - ./secrets:/run/secrets:ro       # only for the optional Radarr/Sonarr key files
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 20s

@@ -1,0 +1,6 @@
+.git
+__pycache__
+data
+secrets
+.env
+screenshot.png
