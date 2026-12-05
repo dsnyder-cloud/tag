@@ -13,10 +13,11 @@ Artwork comes from [fanart.tv](https://fanart.tv), [TMDB](https://www.themoviedb
 
 - **Fills in, never replaces.** Tag only creates files that don't exist. Pictures and NFOs you already have, or change yourself, stay exactly as they are.
 - **Works as things arrive.** New movie folders and new episodes are filled in about a minute after they settle. Anything no provider has yet is checked again daily for a week, then weekly, then monthly.
-- **Lets you choose.** Every title has Logo, Poster, Fanart and Info buttons; shows also have Seasons (season posters and banners, then each episode's picture and NFO). Pick from every option the providers have, or upload your own.
+- **Lets you choose.** Each title opens to its details: clear logo, poster, background and NFO, and for shows each season (season posters and banners, then each episode's picture and NFO). Missing items are buttons that open the right picker. Pick from every option the providers have, or upload your own.
 - **Edits NFOs safely.** The NFO editor changes only the fields you edit and keeps everything else in the file. "Fill from TMDB/TheTVDB" proposes values; "Edit XML" edits the file directly.
-- **Keeps backups.** Whenever Tag replaces a file because you asked it to, the old one is kept in its data folder.
-- **Shows what's missing.** Each row lists what's missing, and the Missing items filter shows only incomplete titles. The Movies and TV Shows buttons have a green or red light for the health of their folders.
+- **Keeps backups.** Whenever Tag replaces a file because you asked it to, the old one is kept in its data folder. Each title's Earlier versions lists them, and you can put one back.
+- **Easy to pick up again.** The front page says how many titles need attention and what is missing; searches, filters and open titles are in the address, so Back, Forward and reloading keep your place.
+- **Shows what's missing.** Each row lists what's missing, and the Needs attention filter shows only incomplete titles. The Movies and TV Shows buttons have a green or red light for the health of their folders.
 
 ## Before you start
 

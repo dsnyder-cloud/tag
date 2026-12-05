@@ -851,5 +851,240 @@ class TestTag(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    # ----- 1.7.0: occasional-user audit (drafts, stale saves, manual fill, scoped requests, recovery) -----
+    def movie_app(self, **kwargs):
+        service = self.create_app(auto_fetch=kwargs.pop("auto_fetch", False), **kwargs)
+        service.scan(now=100)
+        return service
+
+    def test_nfo_stale_save_is_refused_and_keeps_the_newer_edit(self):
+        self.movie()
+        service = self.movie_app()
+        movie_id = service.library()["movies"][0]["id"]
+        first, second = service.nfo(movie_id, "title"), service.nfo(movie_id, "title")
+        self.assertEqual(first["revision"], second["revision"])
+        service.save_nfo(movie_id, "title", {"fields": {"title": "First editor title"}, "revision": first["revision"]})
+        stale_xml = second["xml"].replace("</movie>", "<plot>Second editor plot</plot></movie>")
+        with self.assertRaises(app.TagError) as caught:
+            service.save_nfo(movie_id, "title", {"xml": stale_xml, "revision": second["revision"]})
+        self.assertEqual((caught.exception.status, caught.exception.extra), (409, {"conflict": True}))
+        self.assertIn("<title>First editor title</title>", (self.root/"Example (2020)"/"movie.nfo").read_text())
+        # A new file: "none" refuses to replace one that appeared meanwhile.
+        (self.root/"Example (2020)"/"movie.nfo").unlink()
+        self.assertEqual(service.nfo(movie_id, "title")["revision"], "none")
+        (self.root/"Example (2020)"/"movie.nfo").write_text("<movie><title>Made elsewhere</title></movie>")
+        with self.assertRaises(app.TagError):
+            service.save_nfo(movie_id, "title", {"fields": {"title": "Mine"}, "revision": "none"})
+        self.assertIn("Made elsewhere", (self.root/"Example (2020)"/"movie.nfo").read_text())
+
+    def test_nfo_one_draft_across_fields_and_xml(self):
+        folder = self.movie()
+        (folder/"movie.nfo").write_text('<?xml version="1.0"?>\n<!-- keep me -->\n<movie>\n  <title>Example</title>\n  <!-- inner note -->\n'
+                                        '  <fileinfo><streamdetails><video><codec>h264</codec></video></streamdetails></fileinfo>\n'
+                                        '  <uniqueid type="tmdb">550</uniqueid>\n</movie>\n')
+        service = self.movie_app()
+        movie_id = service.library()["movies"][0]["id"]
+        nfo = service.nfo(movie_id, "title")
+        # Fields -> XML: the edited title shows in the XML; unknown elements and comments stay.
+        preview = service.nfo_preview(movie_id, "title", {"xml": nfo["xml"], "fields": {"title": "Draft title"}})
+        self.assertIn("<title>Draft title</title>", preview["xml"])
+        for kept in ("<!-- keep me -->", "<!-- inner note -->", "<codec>h264</codec>"):
+            self.assertIn(kept, preview["xml"])
+        # XML -> Fields: an XML edit shows in the fields.
+        back = service.nfo_preview(movie_id, "title", {"xml": preview["xml"].replace("</movie>", "<plot>From XML</plot></movie>")})
+        self.assertEqual((back["editable"], back["fields"]["title"], back["fields"]["plot"]), (True, "Draft title", "From XML"))
+        # XML the form can't show: the text is kept and the reason given.
+        broken = service.nfo_preview(movie_id, "title", {"xml": "<movie><title>Open</movie>"})
+        self.assertEqual((broken["editable"], broken["xml"]), (False, "<movie><title>Open</movie>"))
+        self.assertIn("not valid XML", broken["problem"])
+        # Saving the one draft (XML plus a later field change) keeps both.
+        service.save_nfo(movie_id, "title", {"xml": back["xml"], "fields": {"tagline": "Both kept"}, "revision": nfo["revision"]})
+        text = (folder/"movie.nfo").read_text()
+        for kept in ("<title>Draft title</title>", "<plot>From XML</plot>", "<tagline>Both kept</tagline>", "<!-- inner note -->", "<codec>h264</codec>"):
+            self.assertIn(kept, text)
+
+    def test_manual_fill_works_with_automatic_filling_off(self):
+        movie = self.movie()
+        other = self.movie("Other (2021)")
+        service = self.movie_app(auto_fetch=True)
+        service.save_settings({"auto_fill": False})
+        service.scan(now=300)  # settled
+        ids = {m["folder"]: m["id"] for m in service.library()["movies"]}
+        self.assertFalse(service.fill_one(now=500))  # automatic filling is off
+        result = service.fill_now("movie", [ids["Example (2020)"]], "results")
+        self.assertEqual((result["titles"], result["logos"]), (1, 1))
+        self.assertEqual(result["assets"], {"logo": 1, "poster": 1, "fanart": 1})
+        self.assertTrue(service.fill_one(now=500))
+        self.assertTrue((movie/"poster.jpg").is_file() and (movie/"fanart.jpg").is_file())
+        self.assertFalse((other/"poster.jpg").exists())  # not asked for
+        self.assertFalse(service.fill_one(now=500))
+        while service.process_one():
+            pass
+        self.assertTrue((movie/"clearlogo.png").is_file())
+        service.scan(now=600)
+        activity = service.library()["activity"][0]
+        self.assertEqual((activity["scope"], activity["done"], activity["counts"]["filled"], [t["id"] for t in activity["titles"]]),
+                         ("results", True, 1, [ids["Example (2020)"]]))
+        # A title missing only its logo counts as one title with one logo queued.
+        (other/"poster.jpg").write_bytes(jpeg(1000, 1500)); (other/"fanart.jpg").write_bytes(jpeg())
+        service.scan(now=700)
+        result = service.fill_now("movie", [ids["Other (2021)"]])
+        self.assertEqual((result["titles"], result["logos"], result["assets"]), (1, 1, {"logo": 1}))
+
+    def test_fill_outcomes_distinguish_match_unavailable_and_failure(self):
+        self.movie(nfo=False)
+        self.movie("Night Train (2022)")
+        service = self.movie_app()
+        service.scan(now=300)  # settled
+        ids = {m["folder"]: m["id"] for m in service.library()["movies"]}
+        service.fill_now("movie")
+        self.services.failure = app.TagError("Could not reach the artwork service. Tag will retry later.", 502)
+        original = self.services.fanart_payload
+        self.services.fanart_payload = lambda *args: (_ for _ in ()).throw(app.TagError("Could not reach the artwork service.", 502))
+        self.services.tmdb_images = lambda *args, **kwargs: (_ for _ in ()).throw(app.TagError("No artwork was found for this title.", 404))
+        while service.fill_one(now=500) or service.process_one():
+            pass
+        states = {t["id"]: t["state"] for t in service.library()["activity"][0]["titles"]}
+        self.assertEqual(states[ids["Example (2020)"]], "match")      # no NFO ID, no lookup match
+        self.assertEqual(states[ids["Night Train (2022)"]], "failed")  # provider outage
+        self.services.fanart_payload = original
+
+    def test_provider_outage_is_not_already_the_largest(self):
+        self.movie()
+        service = self.movie_app()
+        movie_id = service.library()["movies"][0]["id"]
+        self.services.fanart_payload = lambda *args: (_ for _ in ()).throw(app.TagError("Could not reach the artwork service.", 502))
+        self.services.tmdb_error = app.TagError("Could not reach the artwork service.", 502)
+        options = service.art_options(movie_id, "fanart")
+        self.assertEqual((options["candidates"], options["complete"], options["failed"]), ([], False, True))
+        self.services.tmdb_error = None
+        options = service.art_options(movie_id, "fanart")  # outages are never cached
+        self.assertEqual((options["complete"], options["failed"], options["sources"]["TMDB"]["state"]), (False, False, "ok"))
+
+    def test_artwork_options_follow_the_current_match(self):
+        folder = self.movie()
+        service = self.movie_app()
+        movie_id = service.library()["movies"][0]["id"]
+        self.services.fanart_payload = lambda identity, *args: {"movieposter": [{"id": str(identity), "url": "https://assets.fanart.tv/fanart/p" + str(identity) + ".jpg", "lang": "en"}]}
+        self.services.tmdb_images = lambda *args, **kwargs: {}
+        first = service.art_options(movie_id, "poster")
+        self.assertEqual(first["candidates"][0]["url"], "https://assets.fanart.tv/fanart/p550.jpg")
+        service.save_nfo(movie_id, "title", {"fields": {"uniqueid:tmdb": "777"}})
+        service.scan(now=200)
+        self.assertEqual(service.art_options(movie_id, "poster")["candidates"][0]["url"], "https://assets.fanart.tv/fanart/p777.jpg")
+        # A choice made from the old options is checked against the current match before saving.
+        with self.assertRaises(app.TagError) as caught:
+            service.use_art(movie_id, "poster", "550", identity=first["identity"])
+        self.assertEqual(caught.exception.status, 409)
+        self.assertFalse((folder/"poster.jpg").exists())
+
+    def test_automatic_fills_never_replace_a_file_made_meanwhile(self):
+        folder = self.movie(nfo=False)
+        self.services.existing = [{"path": "/movies/Example (2020)", "tmdbId": 550}]
+        service = self.movie_app()
+        movie_id = service.library()["movies"][0]["id"]
+        owner = jpeg(981, 552, b"owner picture")
+        real_link = os.link
+        def racing_link(src, dst, *args, **kwargs):
+            if dst == "fanart.jpg":
+                (folder/"fanart.jpg").write_bytes(owner)
+            if dst == "movie.nfo":
+                (folder/"movie.nfo").write_text("<movie><title>Owner NFO</title></movie>")
+            return real_link(src, dst, *args, **kwargs)
+        with mock.patch.object(app.os, "link", side_effect=racing_link):
+            self.assertEqual(service.auto_art(movie_id, "fanart"), "exists")
+            self.assertEqual(service.auto_nfo(movie_id, "title"), "exists")
+        self.assertEqual((folder/"fanart.jpg").read_bytes(), owner)
+        self.assertIn("Owner NFO", (folder/"movie.nfo").read_text())
+        self.assertFalse(any(p.name.startswith(".tag-") for p in folder.iterdir()))
+        self.assertFalse((self.data/"backups"/movie_id).exists())  # nothing was replaced, so nothing was backed up
+
+    def test_sonarr_retries_an_inconclusive_answer(self):
+        show = self.series()
+        files, calls = [], []
+        self.services.radarr_movies = lambda media_type="movie": [{"path": "/tv/" + show.name, "id": 4}] if media_type == "tv" else []
+        self.services.episode_files = lambda series_id: (calls.append(series_id), list(files))[1]
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=800)
+        service.scan(now=830)   # too soon: waits a minute first
+        self.assertEqual(len(calls), 1)
+        files.append({"dateAdded": "2020-04-05T11:30:00Z"})
+        service.scan(now=900)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(service.library()["movies"][0]["added"], app.iso_time("2020-04-05T11:30:00Z"))
+        service.scan(now=99999)
+        self.assertEqual(len(calls), 2)  # settled until the show changes
+        # Backoff doubles and stays bounded.
+        record = service.get(service.library()["movies"][0]["id"])
+        record.update(arrival_fingerprint=None)
+        service._save(record)
+        files.clear()
+        for step in range(12):
+            service.scan(now=200000 + step * 10 ** 5)
+        self.assertLessEqual(service.get(record["id"])["arrival_retry_at"] - (200000 + 11 * 10 ** 5), app.App.ARRIVAL_RETRY_MAX)
+
+    def test_check_keys_tests_the_draft_without_saving_it(self):
+        self.movie()
+        service = app.App(self.root, self.data, app.Services(), tv_root=False, auto_fetch=False)
+        self.application = service
+        service.save_settings({"keys": {"tmdb": "saved-tmdb-key-1"}})
+        seen = []
+        with mock.patch.object(app.Services, "fanart_payload", lambda self, *a: seen.append(("fanart", self.key("fanart")))), \
+             mock.patch.object(app.Services, "tmdb", lambda self, *a: seen.append(("tmdb", self.key("tmdb")))), \
+             mock.patch.object(app.Services, "tvdb", lambda self, *a: seen.append(("tvdb", self.key("tvdb")))):
+            result = service.check_keys({"tmdb": "draft-tmdb-key-2", "fanart": "draft-fanart-key"})
+        self.assertIn(("tmdb", "draft-tmdb-key-2"), seen)
+        self.assertEqual((result["tmdb"]["checked"], result["tmdb"]["ok"], result["tvdb"]["message"]), ("draft", True, "No key"))
+        self.assertNotIn("draft", (self.data/"settings.json").read_text())
+        self.assertEqual(service.services.key("tmdb"), "saved-tmdb-key-1")
+        with self.assertRaises(app.TagError):
+            service.check_keys({"tmdb": "bad key with spaces"})
+
+    def test_earlier_versions_can_be_restored(self):
+        folder = self.movie()
+        (folder/"poster.jpg").write_bytes(jpeg(1000, 1500, b"first poster"))
+        service = self.movie_app()
+        movie_id = service.library()["movies"][0]["id"]
+        service.save_art(movie_id, "poster", jpeg(2000, 3000, b"second poster"))
+        versions = service.backups(movie_id, "poster")["versions"]
+        self.assertEqual((len(versions), versions[0]["size"]), (1, [1000, 1500]))
+        self.assertEqual(service.read_backup(movie_id, "poster", versions[0]["name"]), jpeg(1000, 1500, b"first poster"))
+        service.restore(movie_id, "poster", versions[0]["name"])
+        self.assertEqual((folder/"poster.jpg").read_bytes(), jpeg(1000, 1500, b"first poster"))
+        after = service.backups(movie_id, "poster")["versions"]
+        self.assertEqual(len(after), 2)  # the replaced version is kept in turn
+        self.assertTrue(any(service.read_backup(movie_id, "poster", v["name"]) == jpeg(2000, 3000, b"second poster") for v in after))
+        # Logos and NFOs too; names outside this asset's backups are refused.
+        (folder/"clearlogo.png").write_bytes(png(10))
+        service.scan(now=200)
+        app.install_logo(self.root, "Example (2020)", self.data, movie_id, png(200), replace=True)
+        logo = service.backups(movie_id, "logo")["versions"]
+        service.restore(movie_id, "logo", logo[0]["name"])
+        self.assertEqual((folder/"clearlogo.png").read_bytes(), png(10))
+        service.save_nfo(movie_id, "title", {"fields": {"title": "Renamed"}})
+        nfo = service.backups(movie_id, "nfo", level="title")["versions"]
+        service.restore(movie_id, "nfo", nfo[0]["name"], level="title")
+        self.assertIn("<title>Example</title>", (folder/"movie.nfo").read_text())
+        for bad in ("../../settings.json", logo[0]["name"], "poster-20260101T000000Z-zzzzzzzz.jpg"):
+            with self.assertRaises(app.TagError):
+                service.restore(movie_id, "poster", bad)
+
+    def test_rescan_reports_each_library(self):
+        self.movie()
+        self.series()
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        custom = self.base/"My Films"
+        custom.mkdir()
+        service.save_settings({"libraries": [{"path": str(custom), "type": "movie"}, {"path": str(self.tv), "type": "tv"}]})
+        custom.rename(self.base/"My Films offline")
+        service.scan(now=100)
+        results = {r["type"]: r for r in service.scan_results}
+        self.assertEqual((results["movie"]["ok"], results["tv"]["ok"]), (False, True))
+        self.assertIn("My Films", results["movie"]["message"])
+        library = service.library()
+        movie_library = next(l for l in library["monitor"]["libraries"] if l["type"] == "movie")
+        self.assertEqual((movie_library["available"], library["monitor"]["configured"]), (False, True))
+        self.assertEqual(library["monitor"]["health"]["movie"]["state"], "error")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
