@@ -531,9 +531,11 @@ class TestTag(unittest.TestCase):
         service = self.create_app(auto_fetch=False, tv_root=self.tv)
         service.scan(now=100)
         items = {m["folder"]: m for m in service.library()["movies"]}
-        self.assertEqual(items["Old (1999)"]["added"], 1_000_000_000)
-        self.assertEqual(items["New (2024)"]["added"], 1_700_000_000)
-        self.assertEqual(items["Foundation (2021)"]["added"], 1_750_000_000)  # latest episode
+        # Without Radarr/Sonarr: when the file arrived (change time), never its modified time, which the managers
+        # set to the release or air date.
+        for name in ("Old (1999)", "New (2024)", "Foundation (2021)"):
+            self.assertGreater(items[name]["added"], 1_750_000_000 + 1)
+            self.assertLessEqual(items[name]["added"], time.time() + 1)
         self.assertTrue(items["New (2024)"]["has_poster"])
         self.assertFalse(items["Old (1999)"]["has_poster"])
         self.assertFalse(items["Foundation (2021)"]["has_banner"])
@@ -545,6 +547,37 @@ class TestTag(unittest.TestCase):
         service.scan(now=200)
         show_item = next(m for m in service.library()["movies"] if m["folder"] == "Foundation (2021)")
         self.assertEqual((show_item["missing_season_posters"], show_item["missing_thumbs"]), (1, 1))
+
+    def test_date_added_from_radarr_and_sonarr(self):
+        self.movie("Old (1999)"); self.movie("New (2024)"); self.movie("Unmanaged (2001)")
+        show = self.tv_show()
+        files = {7: [{"dateAdded": "2026-11-12T08:00:00Z"}, {"dateAdded": "2026-12-04T19:51:14.1234567Z"}]}
+        self.services.episode_files = lambda series_id: (self.services.calls.append(("episodefile", series_id)), files[series_id])[1]
+        movies = [{"path": "/movies/Old (1999)", "movieFile": {"dateAdded": "2026-11-18T08:32:00Z"}},
+                  {"path": "/movies/New (2024)", "movieFile": {"dateAdded": "2026-12-03T23:41:00Z"}}]
+        series = [{"id": 7, "path": "/tv/Foundation (2021)"}]
+        self.services.radarr_movies = lambda media_type="movie": series if media_type == "tv" else movies
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        items = {m["folder"]: m for m in service.library()["movies"]}
+        self.assertEqual(items["Old (1999)"]["added"], 1794990720)        # Radarr import, not the release date
+        self.assertEqual(items["New (2024)"]["added"], 1796341260)
+        self.assertEqual(items["Foundation (2021)"]["added"], 1796413874)  # Sonarr: newest episode import
+        self.assertGreater(items["Unmanaged (2001)"]["added"], 1_750_000_000)  # not in Radarr: file change time
+        ordered = sorted(items.values(), key=lambda m: -m["added"])
+        self.assertEqual([m["folder"] for m in ordered][:3], ["Unmanaged (2001)", "Foundation (2021)", "New (2024)"])
+        # An upgrade (newer movie file) keeps the first import date; Sonarr is asked again only when a show changes.
+        movies[0]["movieFile"]["dateAdded"] = "2026-12-05T01:00:00Z"
+        service.scan(now=200)
+        self.assertEqual(self.services.calls.count(("episodefile", 7)), 1)
+        items = {m["folder"]: m for m in service.library()["movies"]}
+        self.assertEqual(items["Old (1999)"]["added"], 1794990720)
+        self.assertEqual(items["Foundation (2021)"]["added"], 1796413874)
+        files[7].append({"dateAdded": "2026-12-05T07:01:19Z"})
+        (show/"Season 01"/"Foundation - S01E03 - New.mkv").write_bytes(b"episode-3")
+        service.scan(now=300)
+        self.assertEqual(self.services.calls.count(("episodefile", 7)), 2)
+        self.assertEqual({m["folder"]: m for m in service.library()["movies"]}["Foundation (2021)"]["added"], 1796454079)
 
     def test_poster_options_save_and_backup(self):
         folder = self.movie()

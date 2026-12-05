@@ -2,6 +2,7 @@
 """Tag: a small, private movie-logo service for Synology. Python 3.11+."""
 from __future__ import annotations
 
+import calendar
 import contextlib
 import io
 import hashlib
@@ -28,7 +29,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -460,6 +461,23 @@ def item_id(prefix, relative):
     return hashlib.sha256((prefix + relative).encode()).hexdigest()[:24]
 
 
+def iso_time(value):
+    """Radarr/Sonarr timestamps (UTC, e.g. 2026-12-04T07:36:52Z) as epoch seconds; 0 if missing or invalid."""
+    try:
+        return calendar.timegm(time.strptime(str(value)[:19], "%Y-%m-%dT%H:%M:%S")) if value else 0
+    except ValueError:
+        return 0
+
+
+def managed_entry(movie, items):
+    """The Radarr/Sonarr record whose path is this title's folder, or None."""
+    folder = movie["folder"].replace("\\", "/").rstrip("/")
+    paths = [item for item in items if str(item.get("path", "")).replace("\\", "/").rstrip("/").endswith("/" + folder)]
+    if not paths:
+        paths = [item for item in items if Path(str(item.get("path", ""))).name == Path(folder).name]
+    return paths[0] if len(paths) == 1 else None
+
+
 def scan_movies(root, prefix="movie/"):
     """prefix makes the stable title ID: "movie/" for the original library (IDs kept since 1.0), else the library path."""
     root = Path(root).absolute()
@@ -490,9 +508,11 @@ def scan_movies(root, prefix="movie/"):
                     logo_stat = logo.stat() if logo.is_file() and not logo.is_symlink() else None
                     relative = str(folder.relative_to(root))
                     # Date added: when the main (largest) video file arrived; the NFO if there is no video.
+                    # The change time, not the modified time: Radarr and Sonarr set the modified time to the release date.
+                    # Radarr's own import date replaces this when Radarr is connected (App.manager_arrivals).
                     main = max(videos or nfos, key=lambda p: stats[p].st_size)
                     movies.append({**identity, "media_type": "movie", "id": item_id(prefix, relative), "folder": relative, "root": str(root),
-                                   "fingerprint": hashlib.sha256(json.dumps(signature).encode()).hexdigest(), "added": int(stats[main].st_mtime),
+                                   "fingerprint": hashlib.sha256(json.dumps(signature).encode()).hexdigest(), "added": int(stats[main].st_ctime),
                                    "has_logo": logo_stat is not None, "logo_version": str(logo_stat.st_mtime_ns) if logo_stat else "0", **fanart_state(folder),
                                    "has_nfo": bool(nfos)})
                     return
@@ -538,7 +558,7 @@ def scan_tv(root, prefix="tv/"):
                         details = item.stat()
                         signature.append((str(item.relative_to(folder)), details.st_size, details.st_mtime_ns))
                         if item.suffix.lower() in VIDEO_EXTENSIONS:
-                            newest[0] = max(newest[0], int(details.st_mtime))
+                            newest[0] = max(newest[0], int(details.st_ctime))  # change time; Sonarr sets mtime to the air date
                             if directory != folder and season_number(directory.name) is not None:
                                 seasons.add(season_number(directory.name))
                             if (item.stem + "-thumb.jpg").lower() not in names:
@@ -557,7 +577,7 @@ def scan_tv(root, prefix="tv/"):
             logo_stat = logo.stat() if logo.is_file() and not logo.is_symlink() else None
             relative = str(folder.relative_to(root))
             shows.append({**identity, "media_type": "tv", "id": item_id(prefix, relative), "folder": relative, "root": str(root),
-                          "fingerprint": hashlib.sha256(json.dumps(signature).encode()).hexdigest(), "added": newest[0] or int(folder.stat().st_mtime),
+                          "fingerprint": hashlib.sha256(json.dumps(signature).encode()).hexdigest(), "added": newest[0] or int(folder.stat().st_ctime),
                           "has_logo": logo_stat is not None, "logo_version": str(logo_stat.st_mtime_ns) if logo_stat else "0", **fanart_state(folder, "tv"),
                           "missing_season_posters": len(seasons - season_posters), "missing_thumbs": missing_thumbs[0],
                           "has_nfo": nfo.is_file() and not nfo.is_symlink(), "missing_episode_nfos": missing_nfos[0]})
@@ -911,6 +931,16 @@ class Services:
                     raise TagError("The media manager returned invalid library data.", 502)
                 cached = self.radarr_cache[media_type] = (time.time(), data)
             return [item for item in cached[1] if isinstance(item, dict)]
+
+    def episode_files(self, series_id):
+        """Sonarr's episode files for one series (each has dateAdded, when Sonarr imported it)."""
+        base, key = self.sonarr_url, self.sonarr_key
+        if not key or not base:
+            return []
+        data = self.json(base + "/api/v3/episodefile?seriesId=" + str(int(series_id)), {"X-Api-Key": key})
+        if not isinstance(data, list):
+            raise TagError("The media manager returned invalid library data.", 502)
+        return [item for item in data if isinstance(item, dict)]
 
     def provider_matches(self, movie):
         """Without Radarr/Sonarr: search TMDB (movies) or TheTVDB (shows) for the folder's title and year."""
@@ -1388,6 +1418,7 @@ class App:
                     if movie is None:
                         movie = {"id": entry["id"], "attempts": 0, "next_retry": 0, "match_source": None}
                     movie.update(entry, active=True)
+                    movie["added"] = movie.get("manager_added") or entry["added"]
                     if changed:
                         movie.update(stable_since=now, attempts=0, next_retry=0, candidates=[], candidates_at=0, fanart_options=None, fanart_options_at=0,
                                      fill_next=0, fill_attempts=0, fill_misses=0)
@@ -1415,12 +1446,56 @@ class App:
                         self._save(movie)
                 self.last_scan = now
                 self.scan_error = "; ".join(errors) if errors else None
+            self.manager_arrivals()
             self.wake.set()
         except (OSError, TagError) as exc:
             self.scan_error = str(exc) if isinstance(exc, TagError) else "The media library is unavailable. Check the volume and its permissions."
             self.last_scan = now
         finally:
             self.scan_lock.release()
+
+    def manager_arrivals(self):
+        """Date added from Radarr/Sonarr when connected: when Radarr imported the movie file (the first import is kept,
+        so an upgrade does not move it), and when Sonarr imported a show's newest episode. Files' own dates can't say:
+        both managers set the modified time to the release or air date. Sonarr is asked only about shows that changed."""
+        with self.lock:
+            items = [dict(m) for m in self._all() if m.get("active", True)]
+        for media_type in ("movie", "tv"):
+            group = [m for m in items if m.get("media_type", "movie") == media_type]
+            try:
+                managed = self.services.radarr_movies(media_type) if group else []
+            except TagError:
+                continue
+            if not managed:
+                continue
+            for movie in group:
+                entry = managed_entry(movie, managed)
+                if not entry:
+                    continue
+                if media_type == "movie":
+                    when = iso_time((entry.get("movieFile") or {}).get("dateAdded"))
+                    if not when:
+                        continue
+                    when = min(when, movie.get("manager_added") or when)
+                else:
+                    if movie.get("arrival_fingerprint") == movie["fingerprint"] or not number(entry.get("id")):
+                        continue
+                    try:
+                        files = self.services.episode_files(number(entry["id"]))
+                    except TagError:
+                        break  # Sonarr is unreachable; try again next scan
+                    when = max([iso_time(f.get("dateAdded")) for f in files] + [0])
+                with self.lock:
+                    try:
+                        current = self.get(movie["id"])
+                    except TagError:
+                        continue
+                    if current["fingerprint"] != movie["fingerprint"]:
+                        continue
+                    if when:
+                        current.update(manager_added=when, added=when)
+                    current["arrival_fingerprint"] = movie["fingerprint"]
+                    self._save(current)
 
     def library(self):
         with self.lock:
@@ -1918,12 +1993,9 @@ class App:
         items = self.services.radarr_movies(media_type)
         id_field, public_id = ("tvdbId", "tvdb_id") if media_type == "tv" else ("tmdbId", "tmdb_id")
         match_source = "sonarr" if media_type == "tv" else "radarr"
-        folder = movie["folder"].replace("\\", "/").rstrip("/")
-        paths = [item for item in items if str(item.get("path", "")).replace("\\", "/").rstrip("/").endswith("/" + folder)]
-        if not paths:
-            paths = [item for item in items if Path(str(item.get("path", ""))).name == Path(folder).name]
-        if len(paths) == 1 and number(paths[0].get(id_field)):
-            return number(paths[0][id_field]), match_source
+        managed = managed_entry(movie, items)
+        if managed and number(managed.get(id_field)):
+            return number(managed[id_field]), match_source
         match = select_match(movie, self.services.matches(movie))
         if match:
             return match[public_id], match_source
