@@ -96,7 +96,8 @@
   const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
   const nouns = media => media === 'tv' ? ['show', 'shows'] : ['movie', 'movies'];
   const titleCount = (count, media = state.media) => plural(count, ...nouns(media));
-  const yearTitle = item => `${item.title || 'Untitled'}${item.year ? ` (${item.year})` : ''}`;
+  const hasOwnYear = item => !!item.year && String(item.title || '').trim().endsWith(`(${item.year})`);
+  const yearTitle = item => `${item.title || 'Untitled'}${item.year && !hasOwnYear(item) ? ` (${item.year})` : ''}`;
   function language(code) {
     if (!code || code === '00') return 'Language-free';
     try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code; } catch { return code; }
@@ -314,7 +315,7 @@
     const titleCell = node('td', 'movie-cell');
     const title = button('', 'title-button', () => go({ item: item.id }), `${item.id}|item`);
     title.append(node('span', 'movie-title', item.title || 'Untitled'));
-    if (item.year) title.append(node('span', 'movie-year', String(item.year)));
+    if (item.year && !hasOwnYear(item)) title.append(node('span', 'movie-year', String(item.year)));
     title.setAttribute('aria-label', `Open ${yearTitle(item)}`);
     titleCell.append(title);
     if (item.folder) titleCell.append(node('div', 'movie-folder', item.folder));
@@ -364,7 +365,7 @@
     const down = libraries.filter(entry => !entry.available || entry.error).map(entry => folderName(entry.path));
     const downText = down.length ? `${down.join(' and ')} ${down.length === 1 ? 'isn’t' : 'aren’t'} available` : '';
     if (!items.length) summary.textContent = state.offline ? 'Tag can’t be reached right now.' : down.length ? `${downText}, so no ${many} are listed.` : state.library && !libraries.length ? `No folder is set for ${state.media === 'tv' ? 'TV Shows' : 'Movies'}.` : `No ${many} yet.`;
-    else if (!attention.length) summary.textContent = down.length ? `All ${titleCount(items.length)} listed are complete · ${downText}.` : `All ${titleCount(items.length)} are complete.`;
+    else if (!attention.length) { const all = items.length === 1 ? `The 1 ${one}${down.length ? ' listed' : ''} is complete` : `All ${titleCount(items.length)}${down.length ? ' listed' : ''} are complete`; summary.textContent = down.length ? `${all} · ${downText}.` : `${all}.`; }
     else {
       const link = button(`${titleCount(attention.length)} ${attention.length === 1 ? 'needs' : 'need'} attention`, 'link-button', () => setView({ filter: 'attention' }, false));
       summary.append(link, document.createTextNode(` · ${plural(missingCount(attention), 'missing item')} · ${titleCount(items.length)} in all${down.length ? ` · ${downText}` : ''}`));
