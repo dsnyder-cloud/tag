@@ -765,7 +765,7 @@
       thumb.addEventListener('click', () => go(artRoute));
       const text = node('div', 'episode-text');
       const title = node('strong', '', episode.title); title.prepend(node('span', 'episode-code', code));
-      text.append(title, node('small', '', [episode.aired, episode.intro && `Intro ${episode.intro}`, needs.length ? `Missing: ${needs.join(' and ')}` : 'Complete'].filter(Boolean).join(' · ')), node('small', 'episode-file', episode.file));
+      text.append(title, node('small', '', [episode.aired, episode.intro && `Intro ${episode.intro}`, episode.credits && `Credits ${episode.credits}`, needs.length ? `Missing: ${needs.join(' and ')}` : 'Complete'].filter(Boolean).join(' · ')), node('small', 'episode-file', episode.file));
       const actions = node('div', 'episode-actions');
       actions.append(button(episode.has_thumb ? 'Replace picture' : kinds.thumb.add, `button small ${episode.has_thumb ? 'quiet' : 'primary'}`, () => go(artRoute), keyOf({ ...artRoute, media: route.media })),
         button(episode.has_nfo ? 'Edit info' : 'Add info', `button small ${episode.has_nfo ? 'quiet' : 'primary'}`, () => go(nfoRoute), keyOf({ ...nfoRoute, media: route.media })));
@@ -1343,10 +1343,10 @@
     drawAuto();
     fill.append(autoGroup, node('p', 'nfo-note', 'Tag gets missing NFOs, clear logos, posters, backgrounds, banners, season posters and episode pictures. It never replaces a file that is already there. “Only when I ask” waits for Fill missing items.'));
     const intros = node('section', 'settings-section');
-    intros.append(node('h3', '', 'TV intros'));
+    intros.append(node('h3', '', 'TV intros and credits'));
     let introsOn = settings.intros !== false;
-    const introGroup = node('div', 'filter-group fit'); introGroup.setAttribute('role', 'group'); introGroup.setAttribute('aria-label', 'TV intros');
-    const drawIntros = () => introGroup.replaceChildren(...[[true, 'Mark intros for skipping'], [false, 'Off']].map(([value, text]) => {
+    const introGroup = node('div', 'filter-group fit'); introGroup.setAttribute('role', 'group'); introGroup.setAttribute('aria-label', 'TV intros and credits');
+    const drawIntros = () => introGroup.replaceChildren(...[[true, 'Mark intros and credits'], [false, 'Off']].map(([value, text]) => {
       const choice = node('button', `filter${introsOn === value ? ' active' : ''}`, text); choice.type = 'button'; choice.setAttribute('aria-pressed', String(introsOn === value));
       choice.addEventListener('click', () => { introsOn = value; drawIntros(); changed(); }); return choice;
     }));
@@ -1354,9 +1354,10 @@
     const counts = settings.intro_counts || {};
     const plural = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
     const tally = [counts.marked ? `${plural(counts.marked, 'episode', 'episodes')} marked (${counts.databases.toLocaleString()} from intro databases, ${counts.listening.toLocaleString()} by listening)` : 'No episodes marked yet',
-      counts.none ? `${plural(counts.none, 'episode', 'episodes')} with no intro found yet` : ''].filter(Boolean).join(' · ');
+      counts.none ? `${plural(counts.none, 'episode', 'episodes')} with no intro found yet` : '',
+      counts.credits_marked ? `credits found in ${plural(counts.credits_marked, 'episode', 'episodes')} (${counts.credits_databases.toLocaleString()} from intro databases, ${counts.credits_listening.toLocaleString()} by listening)` : ''].filter(Boolean).join(' · ');
     intros.append(introGroup,
-      node('p', 'nfo-note', `Tag saves each TV episode's intro in an .edl file beside it, so players that read .edl files can skip it. ${settings.listening ? 'Tag listens for the theme the episodes of a season share; when that can’t tell, it asks' : 'Times come from'} the free intro databases TheIntroDB and IntroDB. It never replaces an .edl file that is already there.`),
+      node('p', 'nfo-note', `Tag saves each TV episode's intro and where its credits start in an .edl file beside it, so players that read .edl files can skip them. Credits are only marked when Tag is sure. ${settings.listening ? 'Tag listens for the theme and closing music the episodes of a season share; when that can’t tell, it asks' : 'Times come from'} the free intro databases TheIntroDB and IntroDB. It never replaces an .edl file that is already there.`),
       node('p', 'nfo-note', [tally, counts.activity].filter(Boolean).join(' · ')));
     const keys = node('section', 'settings-section');
     keys.append(node('h3', '', 'API keys'));
