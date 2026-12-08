@@ -15,10 +15,13 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sqlite3
 import stat
 import struct
+import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -29,7 +32,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.7.1"
+VERSION = "1.8.1"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -839,6 +842,47 @@ class Services:
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise TagError("The service returned invalid data.", 502)
 
+    def intro_pause(self, host, seconds):
+        """Keeps requests to one intro database at least `seconds` apart (IntroDB allows about 30 a short while)."""
+        with self.lock:
+            if not hasattr(self, "intro_last"):
+                self.intro_last = {}
+            wait = self.intro_last.get(host, 0) + seconds - time.monotonic()
+            self.intro_last[host] = time.monotonic() + max(0, wait)
+        if wait > 0:
+            time.sleep(wait)
+
+    def intro_lookup(self, tvdb_id, imdb_id, season, episode):
+        """An episode's intro from the public intro databases: {"start", "end", "source"}, {"none": True, "source"}
+        when a database says it has none, or None when neither knows. TheIntroDB uses the TheTVDB id, IntroDB IMDb's."""
+        if tvdb_id:
+            host = INTRO_HOSTS["theintrodb"]
+            self.intro_pause(host, 0.3)
+            query = urllib.parse.urlencode({"tvdb_id": int(tvdb_id), "season": int(season), "episode": int(episode)})
+            try:
+                found = parse_theintrodb(self.json("https://" + host + "/v4/media?" + query, {"Accept": "application/json"}, {host}))
+            except TagError as exc:
+                if exc.status != 404:  # 404 = nobody has sent times for this episode
+                    raise
+                found = None
+            if found:
+                return {"start": found[0], "end": found[1], "source": "TheIntroDB"}
+        if imdb_id and re.fullmatch(r"tt\d{5,12}", str(imdb_id)):
+            host = INTRO_HOSTS["introdb"]
+            self.intro_pause(host, 0.6)
+            query = urllib.parse.urlencode({"imdb_id": imdb_id, "season": int(season), "episode": int(episode)})
+            try:
+                found, none = parse_introdb(self.json("https://" + host + "/segments?" + query, {"Accept": "application/json"}, {host}))
+            except TagError as exc:
+                if exc.status != 404:
+                    raise
+                found, none = None, False
+            if found:
+                return {"start": found[0], "end": found[1], "source": "IntroDB"}
+            if none:
+                return {"none": True, "source": "IntroDB"}
+        return None
+
     def fanart_payload(self, identity, media_type="movie"):
         key = self.fanart_key
         if not key:
@@ -1259,6 +1303,176 @@ def make_thumbnail(data, box=THUMB_SIZE):
         raise TagError("This picture could not be read.", 415)
 
 
+# ----- Intros (1.8.0): <video>.edl beside each TV episode marks its intro for skipping -----
+# Kodi-style .edl files: "start end 3" (seconds) is a stretch a player may offer to skip. Times come first from
+# listening: the stretch of sound a season's episodes share near their start is the theme (needs fpcalc, Chromaprint).
+# When listening can't tell, two public, community-run intro databases are asked (their times may come from another
+# release of the episode: Slow Horses S1E4-6 were 7 s off on one library's files).
+INTRO_HOSTS = {"theintrodb": "api.theintrodb.org", "introdb": "api.introdb.app"}
+INTRO_LISTEN_SECONDS = 600            # how much of each episode's start is listened to
+INTRO_SHORTEST, INTRO_LONGEST = 8, 200
+PRINT_STEP = 4096 / 3 / 11025         # seconds per Chromaprint item (4096-sample frames, 2/3 overlap, 11025 Hz)
+PRINT_BITS = 6                        # items differing in at most this many of 32 bits are the same sound
+PRINT_GAP = 3.5                       # seconds of different sound allowed inside one shared stretch
+INTRO_RECHECK = 7 * 24 * 3600         # an episode with no intro found is looked up again a week later
+INTRO_NONE_RECHECK = 30 * 24 * 3600   # a database said it has no intro
+
+
+def popcount(value):
+    return bin(value).count("1")
+
+
+def sane_intro(start, end):
+    """(start, end) seconds if they look like an intro, else None."""
+    try:
+        start, end = max(0.0, float(start or 0)), float(end)
+    except (TypeError, ValueError):
+        return None
+    if not 3 <= end - start <= 300 or end > 1800:
+        return None
+    return round(start, 2), round(end, 2)
+
+
+def parse_theintrodb(payload):
+    """TheIntroDB /v4/media: {"intro": [{"start_ms": n|null, "end_ms": n|null}], ...}."""
+    intros = payload.get("intro") if isinstance(payload, dict) else None
+    for item in intros if isinstance(intros, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("end_ms"), (int, float)) and not isinstance(item.get("end_ms"), bool):
+            start = item.get("start_ms") if isinstance(item.get("start_ms"), (int, float)) else 0
+            found = sane_intro(start / 1000, item["end_ms"] / 1000)
+            if found:
+                return found
+    return None
+
+
+def parse_introdb(payload):
+    """IntroDB /segments: {"intro": {"start_ms", "end_ms"} | null, "no_intro": bool, ...}. (found, says_none)."""
+    if not isinstance(payload, dict):
+        return None, False
+    intro = payload.get("intro")
+    if isinstance(intro, dict) and isinstance(intro.get("end_ms"), (int, float)) and not isinstance(intro.get("end_ms"), bool):
+        start = intro.get("start_ms") if isinstance(intro.get("start_ms"), (int, float)) else 0
+        found = sane_intro(start / 1000, intro["end_ms"] / 1000)
+        if found:
+            return found, False
+    return None, payload.get("no_intro") is True
+
+
+def read_edl_intro(path):
+    """The first skippable stretch (action 3) in an .edl file, or None."""
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+            return None
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[2] == "3":
+                found = sane_intro(parts[0], parts[1])
+                if found:
+                    return found
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def clock(seconds):
+    seconds = int(round(seconds))
+    return "%d:%02d" % divmod(seconds, 60)
+
+
+def shared_stretches(a, b):
+    """Stretches of sound two fingerprints share, as [(a_start, a_end, b_start)] in items, longest first.
+    Exact matches suggest how the two line up; each line-up is then walked item by item."""
+    positions = {}
+    for j, value in enumerate(b):
+        positions.setdefault(value, []).append(j)
+    shifts = {}
+    for i, value in enumerate(a):
+        found = positions.get(value)
+        if found and len(found) <= 20:  # values repeated everywhere (silence) say nothing about the line-up
+            for j in found:
+                shifts[i - j] = shifts.get(i - j, 0) + 1
+    gap = int(PRINT_GAP / PRINT_STEP)
+    result = []
+    for _, shift in sorted((count, shift) for shift, count in shifts.items() if count >= 5)[-6:]:
+        runs, start, last, good = [], None, None, 0
+        for i in range(max(0, shift), min(len(a), len(b) + shift)):
+            if popcount(a[i] ^ b[i - shift]) <= PRINT_BITS:
+                if start is not None and i - last > gap:
+                    runs.append((start, last + 1, good))
+                    start, good = None, 0
+                if start is None:
+                    start = i
+                last, good = i, good + 1
+        if start is not None:
+            runs.append((start, last + 1, good))
+        for s, e, good in runs:
+            if (INTRO_SHORTEST <= (e - s) * PRINT_STEP <= INTRO_LONGEST and good >= (e - s) * 0.5
+                    and len(set(a[s:e])) >= (e - s) * 0.3):
+                result.append((s, e, s - shift))
+    return sorted(set(result), key=lambda r: r[0] - r[1])
+
+
+def intro_from_prints(target, partners):
+    """(start, end) seconds of the stretch an episode shares with other episodes of its season, or None.
+    With two or more partners, two must agree: a "previously on" recap matches only the episode before."""
+    candidates = []  # (partner index, start, end) in items
+    for index, other in enumerate(partners):
+        for s, e, _ in shared_stretches(target, other)[:4]:
+            candidates.append((index, s, e))
+    need = 2 if len(partners) >= 2 else 1
+    best = None
+    for _, s, e in candidates:
+        support = {}
+        for other_index, s2, e2 in candidates:
+            overlap = min(e, e2) - max(s, s2)
+            if overlap >= 0.5 * min(e - s, e2 - s2):
+                if other_index not in support or (e2 - s2) > (support[other_index][1] - support[other_index][0]):
+                    support[other_index] = (s2, e2)
+        if len(support) >= need:
+            starts = sorted(v[0] for v in support.values())
+            ends = sorted(v[1] for v in support.values())
+            choice = (len(support), e - s, starts[len(starts) // 2], ends[len(ends) // 2])
+            best = max(best, choice) if best else choice
+    if not best:
+        return None
+    start, end = best[2] * PRINT_STEP, best[3] * PRINT_STEP
+    return sane_intro(0 if start < 1.5 else start, end)
+
+
+def listening_available():
+    return shutil.which("fpcalc") is not None
+
+
+def episode_print(path, scratch, stop_event=None, timeout=1800):
+    """Chromaprint fingerprint (list of 32-bit ints) of the first INTRO_LISTEN_SECONDS of a video, at the lowest
+    CPU and disk priority. None when the file has no readable audio."""
+    command = ["fpcalc", "-raw", "-length", str(INTRO_LISTEN_SECONDS), str(path)]
+    if shutil.which("ionice"):
+        command = ["ionice", "-c", "3", "-t"] + command
+    if shutil.which("nice"):
+        command = ["nice", "-n", "19"] + command
+    with tempfile.TemporaryFile(dir=scratch) as output:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                process.wait(timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                if (stop_event and stop_event.is_set()) or time.monotonic() > deadline:
+                    process.kill()
+                    process.wait()
+                    raise TagError("Listening was stopped.", 503)
+        output.seek(0)
+        text = output.read(4 * 1024 * 1024).decode("ascii", errors="replace")
+    match = re.search(r"(?m)^FINGERPRINT=([0-9,\-]+)\s*$", text)
+    if process.returncode != 0 or not match:
+        return None
+    values = [int(v) & 0xFFFFFFFF for v in match.group(1).split(",") if v]
+    return values if len(values) >= int(30 / PRINT_STEP) else None
+
+
+
 class App:
     def __init__(self, root=None, data_dir=None, services=None, interval=None, settle=None, tv_root=None, auto_fetch=None, media_base=None):
         self.root = Path(root or os.environ.get("TAG_MOVIES_DIR", "/Media/Movies")).absolute()
@@ -1273,6 +1487,8 @@ class App:
         self.db.execute("CREATE TABLE IF NOT EXISTS movies (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
         # 1.7.0: each Fill missing items request, so its outcome can be looked at again later.
         self.db.execute("CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, created REAL NOT NULL, data TEXT NOT NULL)")
+        # 1.8.0: what Tag knows about each TV episode's intro (keyed by the video's full path).
+        self.db.execute("CREATE TABLE IF NOT EXISTS intros (path TEXT PRIMARY KEY, data TEXT NOT NULL)")
         self.db.commit()
         self.lock = threading.RLock()
         self.scan_lock = threading.Lock()
@@ -1280,6 +1496,8 @@ class App:
         self.default_interval = max(10, number(interval if interval is not None else os.environ.get("TAG_SCAN_SECONDS", os.environ.get("TAG_SCAN_INTERVAL")), 60))
         self.settle = max(60, number(settle if settle is not None else os.environ.get("TAG_SETTLE_SECONDS"), 60))
         self.stop_event, self.wake, self.rescan = threading.Event(), threading.Event(), threading.Event()
+        self.intro_wake = threading.Event()
+        self.intro_activity = ""
         if isinstance(self.services, Services):
             self.services.stop_event = self.stop_event
         self.last_scan, self.scan_error = None, None
@@ -1318,6 +1536,11 @@ class App:
         """Settings › Fill in missing items automatically (on unless turned off): logos, pictures and NFOs."""
         return self.auto_fetch and self.settings.get("auto_fill", True) is not False
 
+    @property
+    def intros_on(self):
+        """Settings › TV intros (on unless turned off): mark each episode's intro in an .edl file beside it."""
+        return self.settings.get("intros", True) is not False
+
     def apply_settings(self):
         self.interval = max(10, number(self.settings.get("scan_seconds"), self.default_interval))
         keys = self.settings.get("keys") if isinstance(self.settings.get("keys"), dict) else {}
@@ -1343,6 +1566,7 @@ class App:
         files = getattr(self.services, "key_files", {})
         return {"libraries": [{"path": str(path), "type": media_type, "available": path.is_dir() and not path.is_symlink()} for path, media_type, _ in self.libraries()],
                 "scan_seconds": self.interval, "media_base": str(self.media_base), "auto_fill": self.settings.get("auto_fill", True) is not False,
+                "intros": self.intros_on, "intro_counts": self.intro_counts(), "listening": listening_available(),
                 "keys": {name: {"saved": bool(keys.get(name)), "file": bool(read_secret(files.get(name)))} for name in KEY_NAMES}}
 
     def save_settings(self, body):
@@ -1375,6 +1599,10 @@ class App:
             if not isinstance(body["auto_fill"], bool):
                 raise TagError("Choose on or off for automatic filling.")
             settings["auto_fill"] = body["auto_fill"]
+        if "intros" in body:
+            if not isinstance(body["intros"], bool):
+                raise TagError("Choose on or off for TV intros.")
+            settings["intros"] = body["intros"]
         if "keys" in body:
             if not isinstance(body["keys"], dict):
                 raise TagError("Keys must be an object.")
@@ -1401,6 +1629,7 @@ class App:
             self.settings = settings
             self.apply_settings()
         self.rescan.set()
+        self.intro_wake.set()
         return self.public_settings()
 
     def check_keys(self, drafts=None):
@@ -2072,7 +2301,8 @@ class App:
             fallback = re.sub(r"(?i)^.*?\bS\d{1,3}[ ._-]?E\d{1,4}(?:-?E\d{1,4})*[ ._-]*(?:-[ ._]*)?", "", video.stem)
             fallback = re.sub(r"(?i)[ ._]+(?:WEB[- ]?DL|WEBRip|Blu-?ray|HDTV|SDTV|DVD|Remux|Raw-HD|Bluray)\b.*$|[ ._]+(?:480|576|720|1080|2160)p\b.*$", "", fallback).strip(" -._") or video.stem
             thumb = file_version(video.with_name(video.stem + "-thumb.jpg"))
-            result.append({"path": str(video.relative_to(show)), "file": video.name, "title": info.get("title") or fallback,
+            intro = read_edl_intro(video.with_suffix(".edl"))
+            result.append({"intro": (clock(intro[0]) + "–" + clock(intro[1])) if intro else None, "path": str(video.relative_to(show)), "file": video.name, "title": info.get("title") or fallback,
                            "season": info.get("season", numbers[0]), "episode": info.get("episode", numbers[1]), "aired": info.get("aired"),
                            "has_nfo": bool(file_version(video.with_suffix(".nfo"))), "has_thumb": thumb is not None, "thumb_version": thumb or "0"})
         return {"title": movie["title"], "season": season, "label": "Specials" if season == 0 else "Season " + str(season), "episodes": result}
@@ -2566,6 +2796,173 @@ class App:
         return {"titles": len(affected), "logos": logos, "assets": assets, "waiting_for_match": waiting_match, "already_working": busy,
                 "batch": batch["id"] if batch else None}
 
+    # ----- TV intros (1.8.0): one .edl per episode, from the intro databases or by listening -----
+    def intro_get(self, path):
+        with self.lock:
+            row = self.db.execute("SELECT data FROM intros WHERE path=?", (str(path),)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def intro_put(self, path, data):
+        with self.lock:
+            self.db.execute("INSERT INTO intros(path,data) VALUES(?,?) ON CONFLICT(path) DO UPDATE SET data=excluded.data", (str(path), json.dumps(data)))
+            self.db.commit()
+
+    def intro_counts(self):
+        counts = {"marked": 0, "databases": 0, "listening": 0, "none": 0, "waiting": 0}
+        with self.lock:
+            rows = self.db.execute("SELECT data FROM intros").fetchall()
+        for (raw,) in rows:
+            data = json.loads(raw)
+            state = data.get("state")
+            if state == "marked":
+                counts["marked"] += 1
+                counts["listening" if data.get("source") == "listening" else "databases"] += 1
+            elif state == "none":
+                counts["none"] += 1
+            else:
+                counts["waiting"] += 1
+        counts["activity"] = self.intro_activity
+        return counts
+
+    @staticmethod
+    def video_version(video):
+        info = video.stat()
+        return [info.st_size, info.st_mtime_ns]
+
+    def intro_due(self, video, now):
+        """True when an episode has no .edl and Tag hasn't looked for its intro (or it is time to look again)."""
+        if file_version(video.with_suffix(".edl")) is not None:
+            return False  # Tag's own, or one from someone else: never replaced
+        state = self.intro_get(video)
+        try:
+            version = self.video_version(video)
+        except OSError:
+            return False
+        if not state or state.get("version") != version:
+            return True
+        # A marked episode whose .edl was deleted stays as it is: someone removed it on purpose.
+        return state.get("state") != "marked" and state.get("next", 0) <= now
+
+    def intro_seasons(self, now):
+        """[(show, season, videos, due)] for every watched TV season with an episode due, shows in alphabetical order.
+        settings.json "intro_first" (a list of show folder names, no Settings control) puts those shows first, in that order."""
+        work = []
+        with self.lock:
+            shows = [m for m in self._all() if m.get("active", True) and m.get("media_type") == "tv" and now - m.get("stable_since", 0) >= self.settle]
+        first = self.settings.get("intro_first") if isinstance(self.settings.get("intro_first"), list) else []
+        first = [str(name).casefold() for name in first]
+        def position(show):
+            names = {str(show.get("folder", "")).casefold(), str(show.get("title", "")).casefold()}
+            ranks = [first.index(name) for name in names if name in first]
+            return (min(ranks) if ranks else len(first), str(show.get("title") or show.get("folder") or "").casefold())
+        for show in sorted(shows, key=position):
+            try:
+                _, folder = self.show_dir(show)
+                folders = self.season_dirs(folder)
+                numbers = set(folders) | {episode_numbers(p.name)[0] for p in folder.iterdir()
+                                          if p.suffix.lower() in VIDEO_EXTENSIONS and episode_numbers(p.name)[0] is not None}
+                for season in sorted(numbers):
+                    videos = self.season_videos(folder, folders, season)
+                    due = [v for v in videos if self.intro_due(v, now)]
+                    if due:
+                        work.append((show, season, videos, due))
+            except (OSError, TagError):
+                continue
+        return work
+
+    def write_intro(self, show, video, start, end):
+        root = self.media_root(show)
+        folder = str(video.parent.relative_to(root))
+        data = ("%.2f\t%.2f\t3\n" % (start, end)).encode()
+        return install_file(root, folder, video.with_suffix(".edl").name, self.data_dir, show["id"], data, "intro", create_only=True)
+
+    def intro_print(self, video):
+        """An episode's fingerprint, kept in data/intro-prints until the video changes."""
+        folder = self.data_dir / "intro-prints"
+        folder.mkdir(exist_ok=True)
+        version = self.video_version(video)
+        key = hashlib.sha1((str(video) + "|" + str(version)).encode()).hexdigest()
+        cached = folder / (key + ".u32")
+        if cached.is_file():
+            raw = cached.read_bytes()
+            return list(struct.unpack("<%dI" % (len(raw) // 4), raw)) if raw else None
+        values = episode_print(video, self.data_dir, self.stop_event)
+        temporary = folder / (key + "." + uuid.uuid4().hex + ".tmp")
+        temporary.write_bytes(struct.pack("<%dI" % len(values), *values) if values else b"")
+        os.replace(temporary, cached)
+        return values
+
+    def intro_season(self, show, season, videos, due, now):
+        """Find the intro of each due episode of one season: by listening first (it measures this very file), then
+        from the intro databases (their times can come from a different release of the episode). Returns False
+        when Tag is stopping or a database asked it to slow down, so the pass ends and resumes later."""
+        tvdb, imdb = show.get("tvdb_id"), show.get("imdb_id")
+        can_listen = season != 0 and len(videos) >= 2 and listening_available()
+        order = {video: index for index, video in enumerate(videos)}
+        for video in due:
+            if self.stop_event.is_set() or not self.intros_on:
+                return False
+            info = {}
+            with contextlib.suppress(OSError, TagError):
+                info = nfo_summary(video.with_suffix(".nfo"))
+            numbers = episode_numbers(video.name)
+            number_s, number_e = info.get("season", numbers[0]), info.get("episode", numbers[1])
+            try:
+                state = {"version": self.video_version(video), "season": number_s, "episode": number_e, "checked": now}
+            except OSError:
+                continue
+            if can_listen:
+                self.intro_activity = "Listening to " + show.get("title", "a show") + " season " + str(season) + "."
+                index = order[video]
+                partners = sorted((v for v in videos if v != video), key=lambda v: (abs(order[v] - index), order[v]))[:3]
+                found = None
+                try:
+                    target = self.intro_print(video)
+                    prints = [p for p in (self.intro_print(v) for v in partners) if p] if target else []
+                    found = intro_from_prints(target, prints) if target and prints else None
+                except TagError:
+                    return False  # Tag is stopping
+                except OSError as exc:
+                    LOG.warning("Couldn't listen to an episode: %s", exc)
+                if found:
+                    with contextlib.suppress(OSError, TagError):
+                        self.write_intro(show, video, found[0], found[1])
+                    self.intro_put(video, {**state, "state": "marked", "source": "listening", "start": found[0], "end": found[1]})
+                    continue
+            found = None
+            if number_s is not None and number_e is not None and (tvdb or imdb):
+                self.intro_activity = "Looking up " + show.get("title", "a show") + " season " + str(season) + "."
+                try:
+                    found = self.services.intro_lookup(tvdb, imdb, number_s, number_e)
+                except TagError as exc:
+                    if exc.status == 429:
+                        self.intro_activity = "The intro databases asked Tag to slow down; it carries on later."
+                        self.stop_event.wait(300 if exc.retry_after is None else exc.retry_after)
+                        return False
+                    self.intro_put(video, {**state, "state": "error", "message": str(exc), "next": now + 6 * 3600})
+                    continue
+            if found and "start" in found:
+                with contextlib.suppress(OSError, TagError):
+                    self.write_intro(show, video, found["start"], found["end"])
+                self.intro_put(video, {**state, "state": "marked", "source": found["source"], "start": found["start"], "end": found["end"]})
+            elif found and found.get("none"):
+                self.intro_put(video, {**state, "state": "none", "source": found["source"], "next": now + INTRO_NONE_RECHECK})
+            else:
+                self.intro_put(video, {**state, "state": "none", "source": None, "next": now + INTRO_RECHECK})
+        return True
+
+    def intro_pass(self, now=None):
+        """One look through every TV season. Returns how many seasons had work."""
+        now = time.time() if now is None else now
+        work = self.intro_seasons(now) if self.intros_on else []
+        for show, season, videos, due in work:
+            if self.stop_event.is_set() or not self.intros_on:
+                break
+            if not self.intro_season(show, season, videos, due, now):
+                break
+        self.intro_activity = ""
+        return len(work)
+
     def start(self):
         def scanner():
             while not self.stop_event.is_set():
@@ -2588,7 +2985,16 @@ class App:
                     LOG.exception("Unexpected worker error")
                 self.wake.wait(1)
                 self.wake.clear()
-        for name, target in (("tag-scanner", scanner), ("tag-worker", worker)):
+        def intros():
+            self.stop_event.wait(30)  # let the first scan finish
+            while not self.stop_event.is_set():
+                try:
+                    self.intro_pass()
+                except Exception:
+                    LOG.exception("Unexpected intro error")
+                self.intro_wake.wait(3600)  # new episodes arrive with the scan; Settings changes wake it
+                self.intro_wake.clear()
+        for name, target in (("tag-scanner", scanner), ("tag-worker", worker), ("tag-intros", intros)):
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self.threads.append(thread)
@@ -2597,6 +3003,7 @@ class App:
         self.stop_event.set()
         self.wake.set()
         self.rescan.set()
+        self.intro_wake.set()
         for thread in self.threads:
             thread.join(timeout=65)
         with self.lock:

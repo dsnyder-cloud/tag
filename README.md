@@ -14,6 +14,7 @@ Artwork comes from [fanart.tv](https://fanart.tv), [TMDB](https://www.themoviedb
 - **Fills in, never replaces.** Tag only creates files that don't exist. Pictures and NFOs you already have, or change yourself, stay exactly as they are.
 - **Works as things arrive.** New movie folders and new episodes are filled in about a minute after they settle. Anything no provider has yet is checked again daily for a week, then weekly, then monthly.
 - **Lets you choose.** Each title opens to its details: clear logo, poster, background and NFO, and for shows each season (season posters and banners, then each episode's picture and NFO). Missing items are buttons that open the right picker. Pick from every option the providers have, or upload your own.
+- **Marks TV intros.** Each episode gets an `.edl` file with its intro (`start end 3`), so players that read .edl files can offer Skip. Tag listens for the theme the episodes of a season share, so the times fit your own files (needs `fpcalc`, included in the Docker image; about 20 seconds per episode on a small NAS, once). When listening can't tell, it asks the free community databases TheIntroDB and IntroDB. Settings › TV intros turns it off.
 - **Edits NFOs safely.** The NFO editor changes only the fields you edit and keeps everything else in the file. "Fill from TMDB/TheTVDB" proposes values; "Edit XML" edits the file directly.
 - **Keeps backups.** Whenever Tag replaces a file because you asked it to, the old one is kept in its data folder. Each title's Earlier versions lists them, and you can put one back.
 - **Easy to pick up again.** The front page says how many titles need attention and what is missing; searches, filters and open titles are in the address, so Back, Forward and reloading keep your place.
@@ -86,4 +87,4 @@ python3 -m unittest discover -s tests
 
 Tag is a personal side project, shared as-is under the [MIT licence](LICENSE). It is not affiliated with fanart.tv, TMDB or TheTVDB.
 
-This product uses the TMDB API but is not endorsed or certified by TMDB. Metadata and artwork are also provided by TheTVDB (please consider supporting them) and fanart.tv; images remain the property of their creators.
+Intro times come from TheIntroDB (theintrodb.org) and IntroDB (introdb.app); Tag sends them only each show's TheTVDB/IMDb id and the season and episode numbers. This product uses the TMDB API but is not endorsed or certified by TMDB. Metadata and artwork are also provided by TheTVDB (please consider supporting them) and fanart.tv; images remain the property of their creators.

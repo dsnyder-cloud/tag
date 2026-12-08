@@ -765,7 +765,7 @@
       thumb.addEventListener('click', () => go(artRoute));
       const text = node('div', 'episode-text');
       const title = node('strong', '', episode.title); title.prepend(node('span', 'episode-code', code));
-      text.append(title, node('small', '', [episode.aired, needs.length ? `Missing: ${needs.join(' and ')}` : 'Complete'].filter(Boolean).join(' · ')), node('small', 'episode-file', episode.file));
+      text.append(title, node('small', '', [episode.aired, episode.intro && `Intro ${episode.intro}`, needs.length ? `Missing: ${needs.join(' and ')}` : 'Complete'].filter(Boolean).join(' · ')), node('small', 'episode-file', episode.file));
       const actions = node('div', 'episode-actions');
       actions.append(button(episode.has_thumb ? 'Replace picture' : kinds.thumb.add, `button small ${episode.has_thumb ? 'quiet' : 'primary'}`, () => go(artRoute), keyOf({ ...artRoute, media: route.media })),
         button(episode.has_nfo ? 'Edit info' : 'Add info', `button small ${episode.has_nfo ? 'quiet' : 'primary'}`, () => go(nfoRoute), keyOf({ ...nfoRoute, media: route.media })));
@@ -1278,7 +1278,7 @@
     catch (error) { if (finishView(route, token)) showDialogError(error.message, token); return; }
     if (!live(token)) return;
     const libraries = settings.libraries.map(entry => ({ path: entry.path, type: entry.type, available: entry.available }));
-    const initial = JSON.stringify([libraries.map(({ path, type }) => [path, type]), settings.scan_seconds, settings.auto_fill !== false]);
+    const initial = JSON.stringify([libraries.map(({ path, type }) => [path, type]), settings.scan_seconds, settings.auto_fill !== false, settings.intros !== false]);
     const form = node('form', 'settings'); form.noValidate = true;
     const folders = node('section', 'settings-section');
     folders.append(node('h3', '', 'Folders to watch'));
@@ -1342,6 +1342,22 @@
     }));
     drawAuto();
     fill.append(autoGroup, node('p', 'nfo-note', 'Tag gets missing NFOs, clear logos, posters, backgrounds, banners, season posters and episode pictures. It never replaces a file that is already there. “Only when I ask” waits for Fill missing items.'));
+    const intros = node('section', 'settings-section');
+    intros.append(node('h3', '', 'TV intros'));
+    let introsOn = settings.intros !== false;
+    const introGroup = node('div', 'filter-group fit'); introGroup.setAttribute('role', 'group'); introGroup.setAttribute('aria-label', 'TV intros');
+    const drawIntros = () => introGroup.replaceChildren(...[[true, 'Mark intros for skipping'], [false, 'Off']].map(([value, text]) => {
+      const choice = node('button', `filter${introsOn === value ? ' active' : ''}`, text); choice.type = 'button'; choice.setAttribute('aria-pressed', String(introsOn === value));
+      choice.addEventListener('click', () => { introsOn = value; drawIntros(); changed(); }); return choice;
+    }));
+    drawIntros();
+    const counts = settings.intro_counts || {};
+    const plural = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+    const tally = [counts.marked ? `${plural(counts.marked, 'episode', 'episodes')} marked (${counts.databases.toLocaleString()} from intro databases, ${counts.listening.toLocaleString()} by listening)` : 'No episodes marked yet',
+      counts.none ? `${plural(counts.none, 'episode', 'episodes')} with no intro found yet` : ''].filter(Boolean).join(' · ');
+    intros.append(introGroup,
+      node('p', 'nfo-note', `Tag saves each TV episode's intro in an .edl file beside it, so players that read .edl files can skip it. ${settings.listening ? 'Tag listens for the theme the episodes of a season share; when that can’t tell, it asks' : 'Times come from'} the free intro databases TheIntroDB and IntroDB. It never replaces an .edl file that is already there.`),
+      node('p', 'nfo-note', [tally, counts.activity].filter(Boolean).join(' · ')));
     const keys = node('section', 'settings-section');
     keys.append(node('h3', '', 'API keys'));
     const keyInputs = new Map(); const cleared = new Set(); const keyResults = new Map();
@@ -1388,12 +1404,12 @@
     const pending = node('span', 'dirty-note', 'Unsaved changes'); pending.hidden = true;
     const save = node('button', 'button primary', 'Save settings'); save.type = 'submit';
     actions.append(pending, save);
-    const isDirty = () => JSON.stringify([libraries.map(({ path, type }) => [path, type]), Number(select.value), autoFill]) !== initial || Object.keys(draftKeys()).length > 0;
+    const isDirty = () => JSON.stringify([libraries.map(({ path, type }) => [path, type]), Number(select.value), autoFill, introsOn]) !== initial || Object.keys(draftKeys()).length > 0;
     const changed = () => { pending.hidden = !isDirty(); };
     form.addEventListener('submit', async event => {
       event.preventDefault();
       $('dialog-error').hidden = true;
-      const body = { libraries: libraries.map(({ path, type }) => ({ path, type })), scan_seconds: Number(select.value), auto_fill: autoFill, keys: draftKeys() };
+      const body = { libraries: libraries.map(({ path, type }) => ({ path, type })), scan_seconds: Number(select.value), auto_fill: autoFill, intros: introsOn, keys: draftKeys() };
       save.disabled = true; save.textContent = 'Saving…';
       try {
         await api('/api/settings', body);
@@ -1404,7 +1420,7 @@
       } catch (error) { showDialogError(error.message, token); }
       finally { if (live(token)) { save.disabled = false; save.textContent = 'Save settings'; } }
     });
-    form.append(folders, scan, fill, keys, actions);
+    form.append(folders, scan, fill, intros, keys, actions);
     if (!finishView(route, token, form)) return;
     state.guard = { owner: token, what: 'Settings', dirty: () => live(token) && isDirty(), discard: () => {}, persist: () => {}, focus: () => save.focus() };
     if (route.browse) browse(); else $('dialog-title').focus({ preventScroll: true });

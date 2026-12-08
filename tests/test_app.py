@@ -1086,5 +1086,193 @@ class TestTag(unittest.TestCase):
         self.assertEqual((movie_library["available"], library["monitor"]["configured"]), (False, True))
         self.assertEqual(library["monitor"]["health"]["movie"]["state"], "error")
 
+    # ----- 1.8.0 TV intros -----
+    def test_intro_database_answers_are_checked(self):
+        self.assertEqual(app.parse_theintrodb({"intro": [{"start_ms": None, "end_ms": 52000}]}), (0.0, 52.0))
+        self.assertEqual(app.parse_theintrodb({"intro": [{"start_ms": 314499, "end_ms": 331119}]}), (314.5, 331.12))
+        self.assertIsNone(app.parse_theintrodb({"intro": [{"start_ms": 0, "end_ms": None}]}))  # open end: not an intro
+        self.assertIsNone(app.parse_theintrodb({"intro": [{"start_ms": 0, "end_ms": 1000}]}))  # too short
+        self.assertIsNone(app.parse_theintrodb({"error": "no submissions"}))
+        self.assertEqual(app.parse_introdb({"intro": {"start_ms": 314500, "end_ms": 331000}, "no_intro": False}), ((314.5, 331.0), False))
+        self.assertEqual(app.parse_introdb({"intro": None, "no_intro": True}), (None, True))
+        self.assertEqual(app.parse_introdb({"intro": {"start_ms": 0, "end_ms": 900000}}), (None, False))  # 15 minutes: not an intro
+        self.assertEqual(app.parse_introdb("nonsense"), (None, False))
+
+    def test_intro_lookup_tries_theintrodb_then_introdb(self):
+        services = app.Services()
+        answers = []
+        def fake_json(url, headers=None, allowed=None, data=None):
+            answers.append(url)
+            self.assertEqual(len(allowed), 1)
+            if "theintrodb" in url:
+                raise app.TagError("No artwork was found for this title.", 404)
+            return {"intro": {"start_ms": 1000, "end_ms": 61000}, "no_intro": False}
+        services.json = fake_json
+        services.intro_pause = lambda host, seconds: None
+        self.assertEqual(services.intro_lookup(81189, "tt0903747", 1, 2), {"start": 1.0, "end": 61.0, "source": "IntroDB"})
+        self.assertIn("tvdb_id=81189&season=1&episode=2", answers[0])
+        self.assertIn("imdb_id=tt0903747&season=1&episode=2", answers[1])
+        services.json = lambda *a, **k: {"intro": [{"start_ms": 0, "end_ms": 45000}]} if "theintrodb" in a[0] else self.fail("IntroDB asked although TheIntroDB knew")
+        self.assertEqual(services.intro_lookup(81189, "tt0903747", 1, 3)["source"], "TheIntroDB")
+        services.json = lambda *a, **k: (_ for _ in ()).throw(app.TagError("No artwork", 404)) if "theintrodb" in a[0] else {"intro": None, "no_intro": True}
+        self.assertEqual(services.intro_lookup(81189, "tt0903747", 1, 1), {"none": True, "source": "IntroDB"})
+        services.json = lambda *a, **k: (_ for _ in ()).throw(app.TagError("busy", 429, 120))
+        with self.assertRaises(app.TagError):
+            services.intro_lookup(81189, None, 1, 1)
+        self.assertIsNone(services.intro_lookup(None, "not-an-id", 1, 1))
+
+    @staticmethod
+    def prints(seed, length=4800):
+        import random
+        generator = random.Random(seed)
+        return [generator.getrandbits(32) for _ in range(length)]
+
+    @staticmethod
+    def blur(values, seed):
+        """The same sound fingerprinted again: one or two bits differ here and there."""
+        import random
+        generator = random.Random(seed)
+        return [v ^ (1 << generator.randrange(32)) if generator.random() < 0.3 else v for v in values]
+
+    def season_prints(self, theme_at=(400, 250, 900, 30), theme_items=450):
+        theme = self.prints("theme", theme_items)  # ~56 s
+        episodes = []
+        for index, at in enumerate(theme_at):
+            values = self.prints("episode %d" % index)
+            values[at:at + theme_items] = self.blur(theme, index)
+            episodes.append(values)
+        return episodes
+
+    def test_listening_finds_the_shared_theme(self):
+        e1, e2, e3, e4 = self.season_prints()
+        found = app.intro_from_prints(e1, [e2, e3])
+        self.assertIsNotNone(found)
+        self.assertAlmostEqual(found[0], 400 * app.PRINT_STEP, delta=1.5)
+        self.assertAlmostEqual(found[1], 850 * app.PRINT_STEP, delta=1.5)
+        found = app.intro_from_prints(e4, [e3, e2, e1])
+        self.assertAlmostEqual(found[0], 30 * app.PRINT_STEP, delta=1.5)
+        # Different episodes with no shared sound: nothing.
+        self.assertIsNone(app.intro_from_prints(self.prints("a"), [self.prints("b"), self.prints("c")]))
+        # Silence (one value over and over) is not an intro.
+        quiet = [7] * 4800
+        self.assertIsNone(app.intro_from_prints(quiet, [list(quiet), list(quiet)]))
+
+    def test_listening_ignores_a_recap_only_the_previous_episode_shares(self):
+        e1, e2, e3 = (self.prints("plain %d" % i) for i in range(3))
+        theme = self.prints("theme", 400)
+        for values, at in ((e1, 1200), (e2, 1600), (e3, 1300)):
+            values[at:at + 400] = theme
+        e2[100:600] = self.blur(e1[2000:2500], 9)  # "Previously on": 62 s of episode 1, longer than the theme
+        found = app.intro_from_prints(e2, [e1, e3])
+        self.assertAlmostEqual(found[0], 1600 * app.PRINT_STEP, delta=1.5)
+
+    def intro_show(self, episodes=4):
+        show = self.tv/"Breaking Bad (2008)"
+        season = show/"Season 01"
+        season.mkdir(parents=True)
+        (show/"tvshow.nfo").write_text('<tvshow><title>Breaking Bad</title><uniqueid type="tvdb">81189</uniqueid><uniqueid type="imdb">tt0903747</uniqueid></tvshow>')
+        for number in range(1, episodes + 1):
+            (season/("Breaking Bad - S01E%02d.mkv" % number)).write_bytes(b"episode %d" % number)
+        return season
+
+    def test_intros_are_listened_for_first_then_looked_up_and_never_replace_a_file(self):
+        season = self.intro_show(6)
+        (season/"Breaking Bad - S01E04.edl").write_text("10 20 0\n")  # someone else's
+        lookups = []
+        def lookup(tvdb, imdb, number_s, number_e):
+            lookups.append((tvdb, imdb, number_s, number_e))
+            return {5: {"start": 0.0, "end": 52.5, "source": "TheIntroDB"}, 6: {"none": True, "source": "IntroDB"}}.get(number_e)
+        self.services.intro_lookup = lookup
+        # E1-E4 share a theme; E5 and E6 share nothing, so only the databases can help with them.
+        prints = dict(zip(("S01E01", "S01E02", "S01E03", "S01E04"), self.season_prints()))
+        prints["S01E05"], prints["S01E06"] = self.prints("lone 5"), self.prints("lone 6")
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        service.scan(now=161)
+        with mock.patch.object(app, "listening_available", return_value=True), \
+             mock.patch.object(app, "episode_print", side_effect=lambda path, *a, **k: prints[app.re.search(r"S01E\d\d", path.name).group()]) as listened:
+            self.assertEqual(service.intro_pass(now=1000), 1)
+        self.assertEqual(lookups, [(81189, "tt0903747", 1, 5), (81189, "tt0903747", 1, 6)])  # only where listening found nothing
+        self.assertEqual(listened.call_count, 6)  # each episode's start is listened to once, then kept
+        for number, at in ((1, 400), (2, 250), (3, 900)):
+            start, end, action = (season/("Breaking Bad - S01E%02d.edl" % number)).read_text().split()
+            self.assertEqual(action, "3")
+            self.assertAlmostEqual(float(start), at * app.PRINT_STEP, delta=1.5)
+        self.assertEqual((season/"Breaking Bad - S01E04.edl").read_text(), "10 20 0\n")  # never replaced
+        self.assertEqual((season/"Breaking Bad - S01E05.edl").read_text(), "0.00\t52.50\t3\n")
+        self.assertFalse((season/"Breaking Bad - S01E06.edl").exists())  # IntroDB: no intro
+        counts = service.intro_counts()
+        self.assertEqual((counts["marked"], counts["databases"], counts["listening"], counts["none"]), (4, 1, 3, 1))
+        show_id = service.library()["movies"][0]["id"]
+        rows = {e["episode"]: e["intro"] for e in service.episodes(show_id, 1)["episodes"]}
+        self.assertEqual(rows[5], "0:00–0:52")
+        self.assertIsNone(rows[6])
+        # Nothing is due again soon; a deleted .edl of a marked episode is left deleted.
+        (season/"Breaking Bad - S01E05.edl").unlink()
+        self.assertEqual(service.intro_pass(now=2000), 0)
+        # A replaced video is looked at again; a month later the "no intro" episode is too.
+        (season/"Breaking Bad - S01E05.mkv").write_bytes(b"a better copy")
+        lookups.clear()
+        with mock.patch.object(app, "listening_available", return_value=False):
+            self.assertEqual(service.intro_pass(now=3000), 1)
+            self.assertEqual(lookups, [(81189, "tt0903747", 1, 5)])
+            self.assertTrue((season/"Breaking Bad - S01E05.edl").is_file())
+            lookups.clear()
+            service.intro_pass(now=1000 + app.INTRO_NONE_RECHECK + 1)
+        self.assertIn((81189, "tt0903747", 1, 6), lookups)
+
+    def test_intros_can_be_turned_off_and_wait_when_databases_are_busy(self):
+        season = self.intro_show()
+        calls = []
+        def busy(*args):
+            calls.append(args)
+            raise app.TagError("busy", 429, 0)
+        self.services.intro_lookup = busy
+        quiet = mock.patch.object(app, "listening_available", return_value=False)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        service.scan(now=161)
+        self.assertTrue(service.public_settings()["intros"])
+        service.save_settings({"intros": False})
+        self.assertFalse(service.public_settings()["intros"])
+        self.assertEqual(service.intro_pass(now=1000), 0)
+        self.assertEqual(calls, [])
+        with self.assertRaises(app.TagError):
+            service.save_settings({"intros": "yes"})
+        service.save_settings({"intros": True})
+        service.intro_pass(now=1000)
+        self.assertEqual(len(calls), 1)  # stopped at the first "slow down"
+        self.assertEqual(service.intro_counts()["marked"], 0)
+        self.assertEqual(list(season.glob("*.edl")), [])
+        # No fpcalc: episodes the databases don't know wait for them, and nothing is listened to.
+        self.services.intro_lookup = lambda *a: None
+        with mock.patch.object(app, "listening_available", return_value=False), mock.patch.object(app, "episode_print") as listened:
+            service.intro_pass(now=1000)
+        listened.assert_not_called()
+        self.assertEqual(service.intro_counts()["none"], 4)
+
+    def test_intro_order_is_alphabetical_with_an_optional_first_list(self):
+        for name in ("Zoo (2015)", "Alpha (2020)", "Middle (2018)", "Beta (2019)"):
+            season = self.tv/name/"Season 01"
+            season.mkdir(parents=True)
+            (season/"S01E01.mkv").write_bytes(name.encode())
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        service.scan(now=161)
+        names = lambda: [show["folder"] for show, *_ in service.intro_seasons(1000)]
+        self.assertEqual(names(), ["Alpha (2020)", "Beta (2019)", "Middle (2018)", "Zoo (2015)"])
+        service.settings["intro_first"] = ["zoo (2015)", "Middle (2018)", "Not here"]
+        self.assertEqual(names(), ["Zoo (2015)", "Middle (2018)", "Alpha (2020)", "Beta (2019)"])
+
+    def test_edl_reader(self):
+        path = self.base/"x.edl"
+        path.write_text("5 9 0\n61.5\t120.25\t3\n")
+        self.assertEqual(app.read_edl_intro(path), (61.5, 120.25))
+        path.write_text("garbage\n")
+        self.assertIsNone(app.read_edl_intro(path))
+        self.assertIsNone(app.read_edl_intro(self.base/"missing.edl"))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
