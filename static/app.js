@@ -824,14 +824,21 @@
         };
         panes.append(pane('Current', currentSrc, has ? sizeLabel(result.current[0], result.current[1]) : 'Nothing yet'), pane('New', src, `${sizeText}${source ? ` · ${source}` : ''}`));
         const confirm = button(`${has ? info.replace : info.add.replace(/^Choose/, 'Use this')}${has ? '' : ''}`, 'button primary', async () => {
-          confirm.disabled = cancel.disabled = true; confirm.textContent = 'Saving…';
+          // Save closes at once; the download and the write finish in the background and report in a toast.
+          confirm.disabled = cancel.disabled = true;
+          const saving = save();
+          toast(`Saving the ${info.noun} for ${label}…`);
+          returnToOrigin(route);
+          render();
           try {
-            const saved = await save();
+            const saved = await saving;
             toast(`${info.label} ${has ? 'replaced' : 'added'} for ${label}${saved?.width ? ` (${sizeLabel(saved.width, saved.height)})` : ''}.${has ? ' The old one is in Earlier versions.' : ''}`);
+          } catch (error) {
+            toast(`The ${info.noun} for ${label} wasn’t saved. ${error.message}`, true);
+          } finally {
+            await refreshing;  // a list fetched before the save finished would show the old picture
             refresh();
-            if (live(token)) returnToOrigin(route);  // only if this picture is still on screen; a late answer never closes something else
-          } catch (error) { showDialogError(error.message, token); if (error.status === 409 && live(token)) load(true); }
-          finally { if (live(token)) { confirm.disabled = cancel.disabled = false; confirm.textContent = has ? info.replace : info.add; } }
+          }
         });
         const cancel = button('Choose another', 'button secondary', () => { compare.hidden = true; grid.hidden = false; toolbar.hidden = false; });
         const bar = node('div', 'compare-actions'); bar.append(cancel, confirm);
@@ -1508,12 +1515,17 @@
       const actions = node('div', 'compare-actions');
       const skip = button('Skip →', 'button secondary', () => { run.skipped++; next(); });
       const use = button('Replace background and continue', 'button primary', async () => {
-        use.disabled = skip.disabled = true; use.textContent = 'Saving…';
+        // Moves on at once; the download and the write finish in the background and report in a toast.
+        use.disabled = skip.disabled = true;
+        const chosen = selected, saving = api(`/api/movies/${encodeURIComponent(item.id)}/fanart`, { candidate_id: chosen.id });
+        run.upgraded++;
+        if (live(token)) next();
         try {
-          await api(`/api/movies/${encodeURIComponent(item.id)}/fanart`, { candidate_id: selected.id });
-          run.upgraded++; toast(`Background replaced for ${item.title} (${sizeLabel(selected.width, selected.height)}). The old one is in Earlier versions.`); refresh();
-          if (live(token)) next();
-        } catch (error) { showDialogError(error.message, token); if (live(token)) { use.disabled = skip.disabled = false; use.textContent = 'Replace background and continue'; } }
+          await saving;
+          toast(`Background replaced for ${item.title} (${sizeLabel(chosen.width, chosen.height)}). The old one is in Earlier versions.`);
+        } catch (error) {
+          run.upgraded--; toast(`The background for ${item.title} wasn’t saved. ${error.message}`, true);
+        } finally { await refreshing; refresh(); }
       });
       actions.append(skip, use);
       view.append(progress, compare, strip, actions);
