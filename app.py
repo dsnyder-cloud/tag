@@ -32,7 +32,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"

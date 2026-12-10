@@ -9,7 +9,7 @@
   const state = {
     library: null, media: 'movie', sort: localStorage.getItem('tag-sort') === 'added' ? 'added' : 'title',
     views: { movie: { q: '', filter: 'all', ...(savedViews.movie || {}) }, tv: { q: '', filter: 'all', ...(savedViews.tv || {}) } },
-    rows: new Map(), pending: new Set(), dialog: 0, route: { media: 'movie' }, guard: null, offline: false, pendingFocus: null
+    rows: new Map(), pending: new Set(), saving: new Map(), dialog: 0, route: { media: 'movie' }, guard: null, offline: false, pendingFocus: null
   };
   let toastTimer, closingByCode = false, resolveReady;
   const ready = new Promise(resolve => { resolveReady = resolve; });
@@ -117,6 +117,42 @@
   // ---------- what a title needs ----------
   const missingOf = item => item.missing || [];
   const isWorking = item => !!item.working || state.pending.has(item.id);
+  // A picture being saved in the background (1.9.2): its place shows the new picture under a moving "Saving" layer.
+  const savingKey = (id, kind, season, episode) => [id, kind, episode ? '' : season ?? '', episode || ''].join('|');
+  const savingOf = item => [...state.saving.keys()].filter(key => key.startsWith(`${item.id}|`));
+  function markSaving(el, key) {
+    el.dataset.savingKey = key;
+    const preview = state.saving.get(key);
+    if (preview === undefined) return el;
+    el.classList.add('is-saving'); el.setAttribute('aria-busy', 'true');
+    el.replaceChildren();
+    if (preview) { const img = node('img'); img.alt = ''; img.src = preview; el.append(img); }
+    const layer = node('span', 'saving-layer'); layer.append(node('span', 'saving-spinner'), node('span', 'saving-text', 'Saving…'));
+    el.append(layer);
+    return el;
+  }
+  // Saves never wait for each other, except two for the same place: those run in order, so the last choice is the one kept.
+  const saveChains = new Map();
+  function queueSave(key, preview, run) {
+    state.saving.set(key, preview || '');
+    const chain = saveChains.get(key) || { tail: Promise.resolve(), count: 0 };
+    chain.count++;
+    const job = chain.tail.catch(() => {}).then(run);
+    chain.tail = job; saveChains.set(key, chain);
+    const settle = ok => { if (--chain.count === 0) { saveChains.delete(key); finishSaving(key, ok); } };
+    job.then(() => settle(true), () => settle(false));
+    return job;
+  }
+  // Done: the layer goes, the new picture stays. Failed: the places are drawn again from the files as they are.
+  function finishSaving(key, ok) {
+    state.saving.delete(key);
+    const places = [...document.querySelectorAll('[data-saving-key]')].filter(el => el.dataset.savingKey === key);
+    if (ok) for (const el of places) { el.classList.remove('is-saving'); el.removeAttribute('aria-busy'); el.querySelector('.saving-layer')?.remove(); el.classList.remove(...[...el.classList].filter(name => /^no-|^empty$|^missing$/.test(name))); }
+    // A title or season page that is open shows the new state (Missing → size) once the library has caught up.
+    if (!places.some(el => picker.contains(el))) return;
+    const route = state.route;
+    (async () => { await refreshing; await refresh(); if (picker.open && state.route === route && !route.panel) navigate(route, { replace: true, force: true }); })();
+  }
   const needsPerson = item => ['needs_match', 'error'].includes(item.status) || (missingOf(item).length > 0 && ['needs_match', 'failed'].includes(item.fill_outcome));
   const needsAttention = item => missingOf(item).length > 0 || needsPerson(item);
   const missingCount = items => items.reduce((sum, item) => sum + missingOf(item).reduce((n, m) => n + m.count, 0), 0);
@@ -291,7 +327,7 @@
       el.append(img);
     } else el.innerHTML = icons.plus;
     el.addEventListener('click', () => go(route));
-    return el;
+    return markSaving(el, savingKey(item.id, kind));
   }
   function createRow(item) {
     const row = node('tr'); row.dataset.id = item.id;
@@ -393,7 +429,7 @@
     const retained = new Set();
     visible.forEach((item, index) => {
       retained.add(String(item.id));
-      const signature = JSON.stringify([item, state.pending.has(item.id), state.media]);
+      const signature = JSON.stringify([item, state.pending.has(item.id), state.media, savingOf(item)]);
       let record = state.rows.get(String(item.id));
       if (!record || record.signature !== signature) {
         const row = createRow(item);
@@ -646,13 +682,14 @@
     if (route.season !== undefined) return openSeason(item, route, focusKey);
     return openDetails(item, route, focusKey);
   }
-  function assetCard(item, route, { kind, has, image, size, note, actionRoute, historyRoute, extra }) {
+  function assetCard(item, route, { kind, has, image, size, note, actionRoute, historyRoute, extra, where = {} }) {
     const info = kinds[kind];
     const card = node('article', `asset-card${has ? '' : ' missing'}`);
     const frame = node('div', `asset-image shape-${info.shape || (kind === 'logo' ? 'logo' : 'text')}`);
     if (image && has) { const img = node('img'); img.alt = `Current ${info.noun}`; img.src = image; img.loading = 'lazy'; frame.append(img); }
     else if (kind === 'nfo') frame.append(node('span', 'asset-placeholder', has ? 'NFO' : 'No NFO yet'));
     else frame.append(node('span', 'asset-placeholder', 'Missing'));
+    if (kind !== 'nfo' && kind !== 'logo') markSaving(frame, savingKey(item.id, kind, where.season, where.episode));
     const text = node('div', 'asset-text');
     text.append(node('strong', '', info.label), node('small', '', note || (has ? (size || 'In place') : 'Missing')));
     const actions = node('div', 'asset-actions');
@@ -721,6 +758,7 @@
       const row = node('div', `season-row${needs.length ? ' needs' : ''}`);
       const pic = node('div', 'season-thumb');
       if (season.has_poster) { const img = node('img'); img.alt = ''; img.loading = 'lazy'; img.src = `${artUrl(item, 'season-poster', { season: season.season }, 'art-thumb')}&v=${encodeURIComponent(season.poster_version)}`; pic.append(img); }
+      markSaving(pic, savingKey(item.id, 'season-poster', season.season));
       const text = node('div', 'season-text');
       text.append(node('strong', '', season.label), node('small', '', `${plural(season.episodes, 'episode')} · ${needs.length ? `Missing: ${needs.join(', ')}` : 'Complete'}`));
       const open = button(`Open ${season.label}`, `button small ${needs.length ? 'primary' : 'secondary'}`, () => go({ item: item.id, season: season.season }), `season:${season.season}`);
@@ -743,7 +781,7 @@
     for (const kind of ['season-poster', 'season-banner']) {
       const key = kind.split('-')[1];
       const has = season[`has_${key}`], version = season[`${key}_version`];
-      grid.append(assetCard(show, route, { kind, has, image: has ? `${artUrl(show, kind, where, 'art-thumb')}&v=${encodeURIComponent(version)}` : '',
+      grid.append(assetCard(show, route, { kind, has, where, image: has ? `${artUrl(show, kind, where, 'art-thumb')}&v=${encodeURIComponent(version)}` : '',
         actionRoute: { item: show.id, season: route.season, panel: 'art', kind }, historyRoute: { item: show.id, season: route.season, panel: 'history', kind } }));
     }
     grid.append(assetCard(show, route, { kind: 'nfo', has: season.has_nfo, note: season.folder ? (season.has_nfo ? 'season.nfo' : 'No season.nfo yet') : 'This season has no folder, so it can’t have a season.nfo',
@@ -763,6 +801,7 @@
       if (episode.has_thumb) { const img = node('img'); img.alt = ''; img.loading = 'lazy'; img.src = `${artUrl(show, 'thumb', { episode: episode.path }, 'art-thumb')}&v=${encodeURIComponent(episode.thumb_version)}`; thumb.append(img); }
       else { thumb.innerHTML = icons.plus; thumb.append(node('span', '', 'Add episode picture')); }
       thumb.addEventListener('click', () => go(artRoute));
+      markSaving(thumb, savingKey(show.id, 'thumb', undefined, episode.path));
       const text = node('div', 'episode-text');
       const title = node('strong', '', episode.title); title.prepend(node('span', 'episode-code', code));
       text.append(title, node('small', '', [episode.aired, episode.intro && `Intro ${episode.intro}`, episode.credits && `Credits ${episode.credits}`, needs.length ? `Missing: ${needs.join(' and ')}` : 'Complete'].filter(Boolean).join(' · ')), node('small', 'episode-file', episode.file));
@@ -805,6 +844,7 @@
       const intro = node('div', 'art-current');
       const frame = node('div', `art-frame shape-${info.shape}`);
       if (has) { const img = node('img'); img.alt = `Current ${info.noun}`; img.src = currentSrc; frame.append(img); } else frame.append(node('span', 'asset-placeholder', 'Missing'));
+      markSaving(frame, savingKey(item.id, kind, route.season, route.episode));  // an earlier choice still being saved
       const text = node('div');
       text.append(node('strong', '', has ? `Current ${fileName}` : `There is no ${fileName} yet`),
         node('small', '', has ? sizeLabel(result.current[0], result.current[1]) : 'Choose one below or upload your own.'),
@@ -826,8 +866,7 @@
         const confirm = button(`${has ? info.replace : info.add.replace(/^Choose/, 'Use this')}${has ? '' : ''}`, 'button primary', async () => {
           // Save closes at once; the download and the write finish in the background and report in a toast.
           confirm.disabled = cancel.disabled = true;
-          const saving = save();
-          toast(`Saving the ${info.noun} for ${label}…`);
+          const saving = queueSave(savingKey(item.id, kind, route.season, route.episode), src, save);
           returnToOrigin(route);
           render();
           try {
@@ -1517,7 +1556,7 @@
       const use = button('Replace background and continue', 'button primary', async () => {
         // Moves on at once; the download and the write finish in the background and report in a toast.
         use.disabled = skip.disabled = true;
-        const chosen = selected, saving = api(`/api/movies/${encodeURIComponent(item.id)}/fanart`, { candidate_id: chosen.id });
+        const chosen = selected, saving = queueSave(savingKey(item.id, 'fanart'), chosen.preview, () => api(`/api/movies/${encodeURIComponent(item.id)}/fanart`, { candidate_id: chosen.id }));
         run.upgraded++;
         if (live(token)) next();
         try {

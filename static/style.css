@@ -311,3 +311,4 @@ html{scrollbar-width:none}html::-webkit-scrollbar{display:none}
   .notice-actions{margin-left:0}
 }
 @media(max-width:360px){.asset-grid{grid-template-columns:1fr}.toolbar-row .filter{padding:6px 7px}}
+.is-saving{position:relative}.is-saving>img{opacity:.55}.saving-layer{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;background:linear-gradient(100deg,#0b111640 30%,#79e4bb33 50%,#0b111640 70%) 0 0/300% 100%;animation:saving-sweep 1.4s linear infinite;color:#d8f7ea;font-size:12px;font-weight:600;pointer-events:none}.saving-spinner{width:18px;height:18px;border-radius:50%;border:2px solid #79e4bb4d;border-top-color:var(--mint);animation:spin .8s linear infinite;flex-shrink:0}.poster-thumb .saving-text,.season-thumb .saving-text{display:none}@keyframes saving-sweep{from{background-position:100% 0}to{background-position:0 0}}@media(prefers-reduced-motion:reduce){.saving-layer{background:#0b1116a6}}
