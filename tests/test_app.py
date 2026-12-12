@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import http.client
 import http.server
@@ -87,6 +88,12 @@ class FakeServices:
         return self.existing
     def matches(self, movie):
         return self.lookup
+    def imdb_ready(self):
+        return True
+    def imdb_episode(self, tmdb_id, tvdb_id, found, at, title, aired):
+        return ""
+    def imdb_rating(self, imdb_id):
+        return []
 
 
 class TestTag(unittest.TestCase):
@@ -1353,6 +1360,86 @@ class TestTag(unittest.TestCase):
         self.services.tmdb_key, self.services.tmdb_complete = "fake", complete
         self.services.tmdb_id = lambda identity, media_type="movie", tmdb_hint=None: 93740 if media_type == "tv" else 550
         return answers, calls
+
+    def imdb_services(self, lines=b"tt0000001\t5.7\t2000\ntt7023382\t8.3\t9100\ntt1111111\t9.9\t2\n"):
+        """Real Services with made-up answers."""
+        services, asked = app.Services(), []
+        services.key_overrides = {"tmdb": "fake", "tvdb": "fake"}
+        services.imdb_path = self.base/"imdb.sqlite3"
+        answers = {"file": gzip.compress(b"tconst\taverageRating\tnumVotes\n" + lines)}
+        def request(url, headers=None, limit=0, allowed=None, data=None):
+            asked.append(url)
+            if isinstance(answers["file"], Exception):
+                raise answers["file"]
+            return answers["file"]
+        services.request = request
+        return services, answers, asked
+
+    def test_imdb_ratings_file_is_kept_for_a_day_and_survives_a_bad_download(self):
+        services, answers, asked = self.imdb_services()
+        self.assertTrue(services.imdb_ready())
+        self.assertTrue(services.imdb_ready())
+        self.assertEqual(asked, [app.Services.IMDB_URL])
+        self.assertEqual(services.imdb_rating("tt7023382"), [{"name": "imdb", "value": 8.3, "votes": 9100}])
+        for unknown in ("tt1111111", "tt9999999", "", None, "7023382"):  # too few votes, not listed, no ID
+            self.assertEqual(services.imdb_rating(unknown), [])
+        for bad in (b"not gzip", answers["file"][:40], gzip.compress(b"<html>"), app.TagError("down", 502)):
+            answers["file"], services.imdb_failed = bad, 0.0
+            os.utime(services.imdb_path, (1, 1))
+            self.assertTrue(services.imdb_ready())  # the old copy stays in use
+            self.assertEqual(services.imdb_rating("tt7023382")[0]["value"], 8.3)
+            self.assertEqual(os.listdir(self.base).count("imdb.sqlite3.new"), 0)
+        count = len(asked)
+        services.imdb_ready()
+        self.assertEqual(len(asked), count)  # not asked again at once after a failure
+        services.imdb_path.unlink()
+        self.assertFalse(services.imdb_ready())
+
+    def test_imdb_episode_id_from_tmdb_then_thetvdb(self):
+        services, _, _ = self.imdb_services()
+        services.tmdb = lambda path, query=None: {"imdb_id": "tt0667945"} if path == "/tv/5/season/1/episode/2/external_ids" else {"imdb_id": None}
+        services.tvdb_season = lambda show, season: {"episodes": [{"id": 70, "number": 1, "name": "Steven Sees a Ghost", "aired": "2018-10-12"}]}
+        services.tvdb = lambda path: {"remoteIds": [{"sourceName": "Official Website", "id": "x"}, {"sourceName": "IMDB", "id": "tt7023382"}]}
+        self.assertEqual(services.imdb_episode(5, 9, {"episode_number": 2, "season_number": 1}, (1, 2), "x", ""), "tt0667945")
+        self.assertEqual(services.imdb_episode(5, 9, None, (1, 1), "Steven Sees a Ghost", "2018-10-12"), "tt7023382")
+        self.assertEqual(services.imdb_episode(5, 9, None, (1, 1), "Another Name", "2020-01-01"), "")
+        def down(path, query=None):
+            raise app.TagError("down", 502)
+        services.tmdb = down
+        with self.assertRaises(app.TagError):  # an outage is tried again, not taken for "unknown"
+            services.imdb_episode(5, 9, {"episode_number": 2}, (1, 2), "x", "")
+
+    def test_episode_ratings_come_from_imdb_first(self):
+        answers, _ = self.tmdb_answers()
+        season = self.series(nfo=False)/"Season 01"
+        (season.parent/"tvshow.nfo").write_text("<tvshow><title>Foundation</title><uniqueid type='tvdb'>366972</uniqueid></tvshow>")
+        nfo = season/"S01E01.nfo"
+        (season/"S01E01.mkv").write_bytes(b"e")
+        original = "<episodedetails><title>The Emperor's Peace</title><season>1</season><episode>1</episode></episodedetails>"
+        nfo.write_text(original)
+        service = self.create_app(auto_fetch=True, tv_root=self.tv)
+        self.services.imdb_ready = lambda: False
+        service.scan(now=100)
+        self.assertTrue(service.details_one(now=1000))
+        self.assertNotIn("<rating>", nfo.read_text())  # IMDb out of reach the first time: everything but the rating
+        self.assertIn("<director>", nfo.read_text())
+        # A library Tag 1.10 already went through: the unrated episode is looked at at once after the update.
+        service.db.execute("PRAGMA user_version=0"); service.db.commit()
+        service.close(); self.application = None
+        service = self.create_app(auto_fetch=True, tv_root=self.tv)
+        self.services.imdb_ready = lambda: True
+        self.services.imdb_episode = lambda *arguments: "tt7023382"
+        self.services.imdb_rating = lambda identity: [{"name": "imdb", "value": 8.3, "votes": 9100}]
+        service.scan(now=1100)
+        self.assertTrue(service.details_one(now=1200))
+        root = app.nfo_document(nfo.read_text(), "episodedetails")[1].find("episodedetails")
+        self.assertEqual((root.findtext("rating"), [r.get("name") for r in root.findall("ratings/rating")]), ("8.3", ["imdb", "themoviedb"]))
+
+    def test_episode_titles_worded_differently_match_on_the_same_number_and_day(self):
+        episode = [{"episode_number": 1, "name": "Poguelandia", "air_date": "2023-02-23"}, {"episode_number": 2, "name": "The Bells", "air_date": "2023-02-23"}]
+        self.assertEqual(app.match_episode(episode, (3, 1), "Welcome to Poguelandia", "2023-02-23"), episode[0])
+        self.assertIsNone(app.match_episode(episode, (3, 2), "Welcome to Poguelandia", "2023-02-23"))
+        self.assertIsNone(app.match_episode(episode, (3, 1), "Welcome to Poguelandia", "2023-03-02"))
 
     def test_details_are_added_to_a_movie_nfo_and_nothing_in_it_changes(self):
         answers, calls = self.tmdb_answers()

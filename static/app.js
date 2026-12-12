@@ -1398,7 +1398,7 @@
     }));
     drawDetails();
     const completed = settings.details_counts || {};
-    details.append(detailsGroup, node('p', 'nfo-note', `Adds the cast, ratings, directors, writers and other details an NFO lacks. Nothing already in the file is changed, and the old file is kept in Earlier versions. Works while missing items are filled in automatically, and needs a TMDB key.${completed.files ? ` ${completed.files.toLocaleString()} NFOs completed so far${completed.titles_waiting ? `; ${completed.titles_waiting.toLocaleString()} titles still to check` : ''}.` : ''}`));
+    details.append(detailsGroup, node('p', 'nfo-note', `Adds the cast, ratings, directors, writers and other details an NFO lacks. Nothing already in the file is changed, and the old file is kept in Earlier versions. Works while missing items are filled in automatically, and needs a TMDB key. Ratings are IMDb’s where it has one, otherwise TMDB’s.${completed.files ? ` ${completed.files.toLocaleString()} NFOs completed so far${completed.titles_waiting ? `; ${completed.titles_waiting.toLocaleString()} titles still to check` : ''}.` : ''}`));
     const intros = node('section', 'settings-section');
     intros.append(node('h3', '', 'TV intros and credits'));
     let introsOn = settings.intros !== false;

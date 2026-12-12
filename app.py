@@ -5,6 +5,7 @@ from __future__ import annotations
 import calendar
 import contextlib
 import difflib
+import gzip
 import io
 import hashlib
 import html
@@ -33,7 +34,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -451,6 +452,9 @@ def match_episode(episodes, numbers, title, aired):
     if same:
         name = normalized(same.get("name") or "")
         if wanted and (name == wanted or (not generic(wanted) and difflib.SequenceMatcher(None, name, wanted).ratio() >= 0.8)):
+            return same
+        # Same number, same day and much the same words: "Welcome to Poguelandia" and "Poguelandia".
+        if wanted and aired and same.get("air_date") == aired and not generic(wanted) and difflib.SequenceMatcher(None, name, wanted).ratio() >= 0.6:
             return same
     titled = [e for e in episodes if not generic(wanted) and normalized(e.get("name") or "") == wanted]
     if len(titled) == 1:
@@ -1152,6 +1156,96 @@ class Services:
     def tmdb_fanart(self, identity, media_type="movie", tmdb_hint=None):
         return tmdb_backdrops(self.tmdb_images(identity, media_type, tmdb_hint))
 
+    # 1.11.0: IMDb's episode ratings. Radarr and Sonarr don't have them; IMDb publishes every rating (from 5 votes up) in one
+    # file a day, for personal use. Tag keeps it as a small database in the data folder: 1.6 million rows are too many for memory.
+    IMDB_URL = "https://datasets.imdbws.com/title.ratings.tsv.gz"
+    imdb_path, imdb_failed = None, 0.0
+
+    def imdb_refresh(self):
+        """Download IMDb's ratings file and put it in place whole, or leave the copy that is there."""
+        data = self.request(self.IMDB_URL, limit=40 * 1024 * 1024, allowed={"datasets.imdbws.com"})
+        def rows():
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as file:
+                for count, line in enumerate(file):
+                    if count > 20_000_000 or (self.stop_event and self.stop_event.is_set()):
+                        raise TagError("IMDb's ratings file could not be read.", 502)
+                    match = re.fullmatch(rb"tt(\d{5,12})\t(\d{1,2}(?:\.\d)?)\t(\d{1,10})\s*", line)
+                    if match:
+                        yield int(match[1]), float(match[2]), int(match[3])
+        new = self.imdb_path.with_name(self.imdb_path.name + ".new")
+        new.unlink(missing_ok=True)
+        try:
+            with contextlib.closing(sqlite3.connect(new)) as db:
+                db.execute("PRAGMA journal_mode=OFF")
+                db.execute("PRAGMA synchronous=OFF")
+                db.execute("CREATE TABLE ratings (id INTEGER PRIMARY KEY, value REAL NOT NULL, votes INTEGER NOT NULL)")
+                db.executemany("INSERT OR REPLACE INTO ratings VALUES(?,?,?)", rows())
+                db.commit()
+                if not db.execute("SELECT 1 FROM ratings LIMIT 1").fetchone():
+                    raise TagError("IMDb's ratings file was empty.", 502)
+            os.replace(new, self.imdb_path)
+        except (OSError, EOFError, zlib.error, sqlite3.Error):
+            raise TagError("IMDb's ratings file could not be read.", 502)
+        finally:
+            with contextlib.suppress(OSError):
+                new.unlink(missing_ok=True)
+
+    def imdb_ready(self):
+        """True when there is a ratings copy to use. Refreshed when a day old; after a failure the old copy is used for an hour."""
+        if not self.imdb_path:
+            return False
+        try:
+            age = time.time() - self.imdb_path.stat().st_mtime
+        except OSError:
+            age = None
+        if (age is None or age > 24 * 3600) and time.time() - self.imdb_failed > 3600:
+            try:
+                self.imdb_refresh()
+                return True
+            except TagError as exc:
+                if self.stop_event and self.stop_event.is_set():
+                    raise
+                self.imdb_failed = time.time()
+                LOG.info("IMDb's ratings could not be refreshed: %s", exc)
+        return age is not None
+
+    def imdb_rating(self, imdb_id):
+        match = re.fullmatch(r"tt(\d{5,12})", str(imdb_id or ""))
+        if not match or not self.imdb_path or not self.imdb_path.is_file():
+            return []
+        try:
+            with contextlib.closing(sqlite3.connect("file:" + urllib.parse.quote(str(self.imdb_path)) + "?mode=ro", uri=True, timeout=10)) as db:
+                row = db.execute("SELECT value, votes FROM ratings WHERE id=?", (int(match[1]),)).fetchone()
+        except sqlite3.Error:
+            return []
+        return [{"name": "imdb", "value": row[0], "votes": row[1]}] if row and 0 < row[0] <= 10 and row[1] >= MIN_VOTES else []
+
+    def imdb_episode(self, tmdb_id, tvdb_id, found, at, title, aired):
+        """An episode's IMDb ID: from TMDB's record of it, else from TheTVDB's, which numbers shows the way the files do."""
+        def ask(fetch):
+            try:
+                return fetch()
+            except TagError as exc:
+                # Not known there, or no (valid) key: the other service may know. Anything else is tried again later.
+                if exc.status in {404, 422, 503} and not (self.stop_event and self.stop_event.is_set()):
+                    return None
+                raise
+        valid = lambda value: str(value) if re.fullmatch(r"tt\d{5,12}", str(value or "")) else ""
+        if found:
+            season = number(found.get("season_number"), at[0])
+            ids = ask(lambda: self.tmdb("/tv/%d/season/%d/episode/%d/external_ids" % (int(tmdb_id), season, number(found.get("episode_number"), at[1]))))
+            if valid((ids or {}).get("imdb_id")):
+                return valid(ids["imdb_id"])
+        if not self.tvdb_key or not number(tvdb_id):
+            return ""
+        season = ask(lambda: self.tvdb_season(number(tvdb_id), at[0])) or {}
+        listed = [{"id": e.get("id"), "episode_number": e.get("number"), "name": e.get("name"), "air_date": e.get("aired")} for e in season.get("episodes") or [] if isinstance(e, dict)]
+        same = match_episode(listed, at, title, aired)
+        if not same:
+            return ""
+        record = ask(lambda: self.tvdb("/episodes/" + str(int(same["id"])) + "/extended")) or {}
+        return next((valid(r.get("id")) for r in record.get("remoteIds") or [] if isinstance(r, dict) and r.get("sourceName") == "IMDB" and valid(r.get("id"))), "")
+
     def tvdb(self, path):
         """TheTVDB v4: log in with the API key, keep the token, and log in again once if it has expired."""
         key = self.tvdb_key
@@ -1817,10 +1911,22 @@ class App:
         self.db.execute("CREATE TABLE IF NOT EXISTS intros (path TEXT PRIMARY KEY, data TEXT NOT NULL)")
         # 1.10.0: what Tag added to each existing NFO (keyed by its full path) and when to look for the rest again.
         self.db.execute("CREATE TABLE IF NOT EXISTS details (path TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
+            # 1.11.0 can rate episodes TMDB couldn't: those are looked at again now instead of in a week.
+            unrated = {path: json.loads(data) for path, data in self.db.execute("SELECT path, data FROM details").fetchall()}
+            unrated = {path: data for path, data in unrated.items() if "rating" in data.get("missing", [])}
+            for path, data in unrated.items():
+                self.db.execute("UPDATE details SET data=? WHERE path=?", (json.dumps({**data, "next": 0, "tries": 0}), path))
+            for identity, data in self.db.execute("SELECT id, data FROM movies").fetchall():
+                title = json.loads(data)
+                if title.get("media_type") == "tv" and any("/" + str(title.get("folder")) + "/" in path for path in unrated):
+                    self.db.execute("UPDATE movies SET data=? WHERE id=?", (json.dumps({**title, "details_next": 0}), identity))
+            self.db.execute("PRAGMA user_version=1")
         self.db.commit()
         self.lock = threading.RLock()
         self.scan_lock = threading.Lock()
         self.services = services or Services()
+        self.services.imdb_path = self.data_dir / "imdb-ratings.sqlite3"
         self.default_interval = max(10, number(interval if interval is not None else os.environ.get("TAG_SCAN_SECONDS", os.environ.get("TAG_SCAN_INTERVAL")), 60))
         self.settle = max(60, number(settle if settle is not None else os.environ.get("TAG_SETTLE_SECONDS"), 60))
         self.stop_event, self.wake, self.rescan = threading.Event(), threading.Event(), threading.Event()
@@ -3297,6 +3403,12 @@ class App:
                         data = {}
                 found = match_episode(data.get("episodes"), at, own["title"], own["aired"])
                 details = self.episode_details(found, (data.get("credits") or {}).get("cast")) if found else {}
+                if "rating" in opened[2]:  # IMDb's first, as for movies and shows; TMDB's when IMDb has none
+                    if self.services.imdb_ready():
+                        imdb_id = self.services.imdb_episode(tmdb_id, identity, found, at, own["title"], own["aired"])
+                        details["rating"] = self.services.imdb_rating(imdb_id) + (details.get("rating") or [])
+                    elif not self.details_get(root / folder / name).get("tries"):
+                        details["rating"] = []  # IMDb can't be reached: TMDB's is used only if that is still so next time
                 try:
                     written += self.details_write(movie, root, folder, name, "episodedetails", opened, details,
                                                   self.nfo_label("episode", episode=str(video.relative_to(show))), now)
