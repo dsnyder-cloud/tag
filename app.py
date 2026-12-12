@@ -34,7 +34,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.11.0"
+VERSION = "1.11.1"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -394,6 +394,27 @@ def complete_nfo(text, tag, details, skip=()):
     if not all(item in remaining for item in nfo_contents(text, tag)) or set(added) & set(nfo_missing(result, tag)):
         raise TagError("The NFO could not be completed without changing it.", 409)
     return result, added
+
+
+def replace_tmdb_rating(text, tag, imdb):
+    """The NFO with IMDb's rating first and TMDB's second, or None unless its only rating is TMDB's, just as Tag writes it."""
+    before, wrapper, after = nfo_document(text, tag)
+    element = wrapper.find(tag)
+    plain, groups = element.findall("rating"), element.findall("ratings")
+    entries = [item for group in groups for item in group]
+    if not imdb or nfo_missing(text, tag) is None or len(plain) != 1 or len(groups) != 1 or len(entries) != 1:
+        return None
+    entry, value = entries[0], (plain[0].text or "").strip()
+    if entry.tag != "rating" or entry.get("name") != "themoviedb" or not positive(value) or (entry.findtext("value") or "").strip() != value:
+        return None
+    votes = number(entry.findtext("votes"))
+    element.remove(plain[0])
+    element.remove(groups[0])
+    bare = before + (wrapper.text or "") + "".join(ET.tostring(child, encoding="unicode") for child in wrapper) + after
+    tmdb = {"name": "themoviedb", "value": value, **({"votes": votes} if votes else {})}
+    result, added = complete_nfo(bare, tag, {"rating": list(imdb) + [tmdb]})
+    others = lambda source: [item for item in nfo_contents(source, tag) if not re.match(r"<ratings?[\s>]", item)]
+    return result if added == ["rating"] and others(result) == others(text) else None
 
 
 def tmdb_people(cast, limit):
@@ -1922,6 +1943,20 @@ class App:
                 if title.get("media_type") == "tv" and any("/" + str(title.get("folder")) + "/" in path for path in unrated):
                     self.db.execute("UPDATE movies SET data=? WHERE id=?", (json.dumps({**title, "details_next": 0}), identity))
             self.db.execute("PRAGMA user_version=1")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 2:
+            # 1.11.1: once, the TMDB ratings 1.10.0 added to episodes make way for IMDb's. Nobody else's ratings are touched.
+            rated = {path: json.loads(data) for path, data in self.db.execute("SELECT path, data FROM details").fetchall()}
+            rated = {path: data for path, data in rated.items() if "rating" in data.get("added", []) and not data.get("kept")}
+            for identity, data in self.db.execute("SELECT id, data FROM movies").fetchall():
+                title = json.loads(data)
+                if title.get("media_type") != "tv":
+                    continue
+                episodes = [path for path in rated if "/" + str(title.get("folder")) + "/" in path and not path.endswith("/tvshow.nfo")]
+                for path in episodes:
+                    self.db.execute("UPDATE details SET data=? WHERE path=?", (json.dumps({**rated[path], "switch": True}), path))
+                if episodes:
+                    self.db.execute("UPDATE movies SET data=? WHERE id=?", (json.dumps({**title, "details_next": 0}), identity))
+            self.db.execute("PRAGMA user_version=2")
         self.db.commit()
         self.lock = threading.RLock()
         self.scan_lock = threading.Lock()
@@ -3309,6 +3344,25 @@ class App:
                                 "next": now + (self.DETAILS_RECHECK if tries < 5 else 30 * 24 * 3600)})
         return bool(added)
 
+    def switch_rating(self, movie, root, folder, name, imdb_id, label):
+        """Once per episode: IMDb's rating in place of the TMDB one Tag added. True when the file was written."""
+        path = Path(root) / folder / name
+        version = file_version(path)
+        imdb, result = self.services.imdb_rating(imdb_id), None
+        if version and imdb:
+            try:
+                text = self.read_nfo_file(Path(root), folder, name)
+                result = replace_tmdb_rating(text, "episodedetails", imdb) if text is not None else None
+            except TagError:
+                pass  # no longer a file Tag can edit: left as it is
+        if result:
+            with self.lock:
+                install_file(root, folder, name, self.data_dir, movie["id"], result.encode("utf-8"), label, expected=version)
+        state = self.details_get(path)
+        state.pop("switch", None)
+        self.details_put(path, state)
+        return bool(result)
+
     def movie_details(self, tmdb_id):
         data = self.services.tmdb_complete("/movie/" + str(int(tmdb_id)), "credits,release_dates,videos")
         crew, cast = (data.get("credits") or {}).get("crew"), (data.get("credits") or {}).get("cast")
@@ -3386,9 +3440,13 @@ class App:
                     return written
                 folder, name = str(video.parent.relative_to(root)), video.stem + ".nfo"
                 opened = self.details_open(root, folder, name, "episodedetails", now)
-                if not opened:
+                switch = bool(self.details_get(root / folder / name).get("switch")) and self.services.imdb_ready()
+                if not opened and not switch:
                     continue
-                own = nfo_fields(opened[0], "episodedetails")
+                try:
+                    own = nfo_fields(opened[0] if opened else self.read_nfo_file(root, folder, name) or "", "episodedetails")
+                except TagError:
+                    continue
                 at = (number(own["season"], -1), number(own["episode"], -1))
                 if at[0] != season or at[1] < 0:
                     at = episode_numbers(video.name)
@@ -3402,6 +3460,16 @@ class App:
                             raise
                         data = {}
                 found = match_episode(data.get("episodes"), at, own["title"], own["aired"])
+                label = self.nfo_label("episode", episode=str(video.relative_to(show)))
+                if switch:
+                    try:
+                        written += self.switch_rating(movie, root, folder, name, self.services.imdb_episode(tmdb_id, identity, found, at, own["title"], own["aired"]), label)
+                    except TagError as exc:
+                        if exc.status != 409:
+                            raise
+                    opened = self.details_open(root, folder, name, "episodedetails", now)  # the file may be a new one now
+                    if not opened:
+                        continue
                 details = self.episode_details(found, (data.get("credits") or {}).get("cast")) if found else {}
                 if "rating" in opened[2]:  # IMDb's first, as for movies and shows; TMDB's when IMDb has none
                     if self.services.imdb_ready():
@@ -3410,8 +3478,7 @@ class App:
                     elif not self.details_get(root / folder / name).get("tries"):
                         details["rating"] = []  # IMDb can't be reached: TMDB's is used only if that is still so next time
                 try:
-                    written += self.details_write(movie, root, folder, name, "episodedetails", opened, details,
-                                                  self.nfo_label("episode", episode=str(video.relative_to(show))), now)
+                    written += self.details_write(movie, root, folder, name, "episodedetails", opened, details, label, now)
                 except TagError as exc:
                     if exc.status != 409:  # the file changed meanwhile: looked at again next time
                         raise

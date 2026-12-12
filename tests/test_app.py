@@ -1435,6 +1435,42 @@ class TestTag(unittest.TestCase):
         root = app.nfo_document(nfo.read_text(), "episodedetails")[1].find("episodedetails")
         self.assertEqual((root.findtext("rating"), [r.get("name") for r in root.findall("ratings/rating")]), ("8.3", ["imdb", "themoviedb"]))
 
+    def test_tmdb_ratings_tag_added_are_switched_to_imdb_once(self):
+        self.tmdb_answers()
+        show = self.series(nfo=False); season = show/"Season 01"
+        (show/"tvshow.nfo").write_text("<tvshow><title>Foundation</title><uniqueid type='tvdb'>366972</uniqueid></tvshow>")
+        nfo = season/"S01E01.nfo"
+        (season/"S01E01.mkv").write_bytes(b"e")
+        nfo.write_text("<episodedetails><title>The Emperor's Peace</title><season>1</season><episode>1</episode><!-- mine --></episodedetails>")
+        service = self.create_app(auto_fetch=True, tv_root=self.tv)
+        service.scan(now=100)
+        service.details_one(now=1000)
+        with_tmdb, show_nfo = nfo.read_text(), (show/"tvshow.nfo").read_text()
+        self.assertIn('name="themoviedb"', with_tmdb)
+        def upgraded(now):
+            nonlocal service
+            service.db.execute("PRAGMA user_version=1"); service.db.commit()
+            service.close(); self.application = None
+            service = self.create_app(auto_fetch=True, tv_root=self.tv)
+            service.scan(now=now); service.details_one(now=now + 100)
+        self.services.imdb_rating = lambda identity: []
+        upgraded(2000)
+        self.assertEqual(nfo.read_text(), with_tmdb)  # IMDb has none: TMDB's stays
+        self.services.imdb_episode = lambda *arguments: "tt7023382"
+        self.services.imdb_rating = lambda identity: [{"name": "imdb", "value": 8.3, "votes": 9100}]
+        service.scan(now=2500); service.details_one(now=99999999)
+        self.assertEqual(nfo.read_text(), with_tmdb)  # looked at once, not for ever
+        upgraded(3000)
+        root = app.nfo_document(nfo.read_text(), "episodedetails")[1].find("episodedetails")
+        self.assertEqual((root.findtext("rating"), [(r.get("name"), r.get("default"), r.findtext("value"), r.findtext("votes")) for r in root.findall("ratings/rating")]),
+                         ("8.3", [("imdb", "true", "8.3", "9100"), ("themoviedb", None, "7.6", "90")]))
+        self.assertIn("<!-- mine -->", nfo.read_text())
+        self.assertEqual((show/"tvshow.nfo").read_text(), show_nfo)
+        self.assertTrue(any(f.read_text() == with_tmdb for f in (self.data/"backups").glob("*/nfo-*.nfo")))
+        imdb = [{"name": "imdb", "value": 8.3, "votes": 9100}]
+        for other in (with_tmdb.replace("<rating>7.6", "<rating>9.9"), with_tmdb.replace("themoviedb", "trakt"), nfo.read_text(), "<episodedetails><title>X</title><rating>7.6</rating></episodedetails>"):
+            self.assertIsNone(app.replace_tmdb_rating(other, "episodedetails", imdb))  # someone else's rating
+
     def test_episode_titles_worded_differently_match_on_the_same_number_and_day(self):
         episode = [{"episode_number": 1, "name": "Poguelandia", "air_date": "2023-02-23"}, {"episode_number": 2, "name": "The Bells", "air_date": "2023-02-23"}]
         self.assertEqual(app.match_episode(episode, (3, 1), "Welcome to Poguelandia", "2023-02-23"), episode[0])

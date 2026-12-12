@@ -76,6 +76,8 @@ docker compose up -d --build
 
 Settings, backups and the library state are in `./data`.
 
+**Updating from 1.10.0 or 1.11.0:** once, TMDB ratings that Tag itself added to episodes are replaced by IMDb's where IMDb has one (TMDB's stays in the file as the second rating). Ratings from anywhere else are left alone, and the old files are kept.
+
 **Updating from a version before 1.10.0:** Tag now also adds missing details to NFO files you already have, and starts about a minute after the update. The old files are kept in `./data/backups`. If you don't want this, set `"details": false` in `./data/settings.json` before updating (create the file with `{"details": false}` if it isn't there), or turn off **Complete existing NFOs** in Settings.
 
 ## Development
