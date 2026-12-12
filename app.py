@@ -34,7 +34,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.11.1"
+VERSION = "1.12.0"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -283,7 +283,8 @@ NFO_COMPLETE = {
     "episodedetails": ["aired", "plot", "runtime", "director[]", "credits[]", "uniqueid:tmdb", "rating", "actor"],
 }
 # Many titles never have these, so on their own they are no reason to keep asking TMDB.
-NFO_OPTIONAL = {"set", "trailer", "tagline", "enddate", "originaltitle", "country[]"}
+# A trailer isn't among them (1.12.0): a new title's often appears later, so Tag keeps looking.
+NFO_OPTIONAL = {"set", "tagline", "enddate", "originaltitle", "country[]"}
 MIN_VOTES = 5  # a TMDB score from fewer votes says too little
 
 
@@ -292,6 +293,12 @@ def positive(value):
         return float(value) > 0
     except (TypeError, ValueError):
         return False
+
+
+def trailer_link(value):
+    """The link, or "" for one that names no video ("…?video_id=" with nothing after it)."""
+    value = str(value or "").strip()
+    return "" if re.search(r"(?:[?&](?:video_id|v)=|youtu\.be/|/embed/)$", value) else value
 
 
 def nfo_has_rating(element):
@@ -316,6 +323,8 @@ def nfo_missing(text, tag):
             there = any((a.findtext("name") or "").strip() for a in element.findall("actor"))
         elif name == "set":
             there = any("".join(x.itertext()).strip() for x in element.findall("set"))
+        elif name == "trailer":
+            there = any(trailer_link(x.text) for x in element.findall("trailer"))
         else:
             there = bool((element.findtext(name) or "").strip())
         if not there:
@@ -329,6 +338,8 @@ def nfo_contents(text, tag):
     for child in nfo_document(text, tag)[1].find(tag):
         if isinstance(child.tag, str):
             if not "".join(child.itertext()).strip() and (child.tag in {"uniqueid", "set"} or not any(x.attrib for x in child.iter())):
+                continue
+            if child.tag == "trailer" and not trailer_link(child.text):
                 continue
             if child.tag in {"rating", "ratings"} and not positive(child.text) and not any(positive(r.findtext("value")) for r in child.findall("rating")):
                 continue
@@ -438,11 +449,21 @@ def tmdb_rating(data):
     return [{"name": "themoviedb", "value": round(float(data["vote_average"]), 1), "votes": number(data.get("vote_count"))}]
 
 
-def tmdb_trailer(videos):
-    found = [v for v in (videos or {}).get("results") or [] if isinstance(v, dict) and v.get("site") == "YouTube" and v.get("type") == "Trailer"
-             and re.fullmatch(r"[A-Za-z0-9_-]{6,20}", str(v.get("key") or ""))]
-    found.sort(key=lambda v: not v.get("official"))
-    return "plugin://plugin.video.youtube/play/?video_id=" + found[0]["key"] if found else ""
+def youtube_id(value):
+    return str(value) if re.fullmatch(r"[A-Za-z0-9_-]{11}", str(value or "")) else ""
+
+
+def tmdb_videos(videos, kind="Trailer"):
+    """YouTube IDs of TMDB's videos of one kind, official ones first."""
+    found = [v for v in (videos or {}).get("results") or [] if isinstance(v, dict) and v.get("site") == "YouTube" and v.get("type") == kind and youtube_id(v.get("key"))]
+    return [v["key"] for v in sorted(found, key=lambda v: not v.get("official"))]
+
+
+def tvdb_trailers(items):
+    """YouTube IDs of TheTVDB's English trailers."""
+    links = [re.fullmatch(r"https?://(?:www\.)?(?:youtube\.com/watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11})(?:[&?].*)?", str(i.get("url") or ""))
+             for i in items or [] if isinstance(i, dict) and i.get("language") in {"eng", None, ""}]
+    return [link[1] for link in links if link]
 
 
 def crew_names(crew, test, limit=10):
@@ -1173,6 +1194,50 @@ class Services:
     # 1.10.0: details for completing NFOs. Not cached: these answers are large and each is used once.
     def tmdb_complete(self, path, extra):
         return self.tmdb(path, {"append_to_response": extra})
+
+    def youtube_plays(self, video):
+        """False when YouTube says the video is gone or private. An outage says nothing about the video: True."""
+        url = "https://www.youtube.com/oembed?" + urllib.parse.urlencode({"format": "json", "url": "https://www.youtube.com/watch?v=" + video})
+        try:
+            self.request(url, limit=1024 * 1024, allowed={"www.youtube.com"})
+        except TagError as exc:
+            if self.stop_event and self.stop_event.is_set():
+                raise
+            return exc.status not in {404, 503}  # 503: refused, which is how YouTube answers for a private video
+        return True
+
+    def trailer(self, kind, tmdb_id, data, tvdb_id=None):
+        """1.12.0: the link to a title's trailer, or "". The first video that plays, from: TMDB's trailers; for a show, its first
+        season's, TheTVDB's and then the later seasons'; for a movie, Radarr's; trailers in the original language; teasers."""
+        path = "/" + kind + "/" + str(int(tmdb_id))
+        def season(numbers):
+            for n in numbers:
+                yield from tmdb_videos(self.tmdb(path + "/season/" + str(n) + "/videos"))
+        def radarr():
+            managed = next((m for m in self.radarr_movies("movie") if number(m.get("tmdbId")) == int(tmdb_id)), {})
+            return [v for v in [youtube_id(managed.get("youTubeTrailerId"))] if v]
+        def original():
+            language = str(data.get("original_language") or "")
+            return tmdb_videos(self.tmdb(path + "/videos", {"include_video_language": language})) if re.fullmatch(r"[a-z]{2}", language) and language != "en" else []
+        sources = [lambda: tmdb_videos(data.get("videos"))]
+        if kind == "tv":
+            seasons = sorted(n for n in (number(s.get("season_number")) for s in data.get("seasons") or [] if isinstance(s, dict)) if n > 0)[:30]
+            sources += [lambda: season(seasons[:1]), lambda: tvdb_trailers(self.tvdb_series(tvdb_id).get("trailers")) if tvdb_id and self.tvdb_key else [],
+                        lambda: season(seasons[1:])]
+        else:
+            sources.append(radarr)
+        sources += [original, lambda: tmdb_videos(data.get("videos"), "Teaser")]
+        tried = set()
+        for source in sources:
+            try:
+                for video in source():
+                    if video not in tried and self.youtube_plays(video):
+                        return "plugin://plugin.video.youtube/play/?video_id=" + video
+                    tried.add(video)
+            except TagError:  # one source being down doesn't hold up the others or the rest of the NFO
+                if self.stop_event and self.stop_event.is_set():
+                    raise
+        return ""
 
     def tmdb_fanart(self, identity, media_type="movie", tmdb_hint=None):
         return tmdb_backdrops(self.tmdb_images(identity, media_type, tmdb_hint))
@@ -1957,6 +2022,18 @@ class App:
                 if episodes:
                     self.db.execute("UPDATE movies SET data=? WHERE id=?", (json.dumps({**title, "details_next": 0}), identity))
             self.db.execute("PRAGMA user_version=2")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 3:
+            # 1.12.0 knows more places for trailers: titles without one are looked at again now.
+            without = {path: json.loads(data) for path, data in self.db.execute("SELECT path, data FROM details").fetchall()}
+            without = {path: data for path, data in without.items() if "trailer" in data.get("missing", [])}
+            for path, data in without.items():
+                self.db.execute("UPDATE details SET data=? WHERE path=?", (json.dumps({**data, "next": 0, "tries": 0}), path))
+            for identity, data in self.db.execute("SELECT id, data FROM movies").fetchall():
+                title = json.loads(data)
+                # Every movie: an NFO whose link names no video counted as complete until now. Only one small file each is read.
+                if title.get("media_type") != "tv" or any("/" + str(title.get("folder")) + "/" in path for path in without):
+                    self.db.execute("UPDATE movies SET data=? WHERE id=?", (json.dumps({**title, "details_next": 0}), identity))
+            self.db.execute("PRAGMA user_version=3")
         self.db.commit()
         self.lock = threading.RLock()
         self.scan_lock = threading.Lock()
@@ -3363,7 +3440,7 @@ class App:
         self.details_put(path, state)
         return bool(result)
 
-    def movie_details(self, tmdb_id):
+    def movie_details(self, tmdb_id, trailer=True):
         data = self.services.tmdb_complete("/movie/" + str(int(tmdb_id)), "credits,release_dates,videos")
         crew, cast = (data.get("credits") or {}).get("crew"), (data.get("credits") or {}).get("cast")
         names = lambda items: [str(i["name"]) for i in items or [] if isinstance(i, dict) and i.get("name")]
@@ -3378,9 +3455,9 @@ class App:
                 "uniqueid:tmdb": str(data.get("id") or ""), "uniqueid:imdb": data.get("imdb_id") or "",
                 "rating": manager_rating(managed.get("ratings")) or tmdb_rating(data), "actor": tmdb_people(cast, 30),
                 "set": {"name": collection["name"], "id": collection.get("id")} if collection.get("name") else None,
-                "status": data.get("status"), "trailer": tmdb_trailer(data.get("videos"))}
+                "status": data.get("status"), "trailer": self.services.trailer("movie", tmdb_id, data) if trailer else ""}
 
-    def show_details(self, tmdb_id, tvdb_id):
+    def show_details(self, tmdb_id, tvdb_id, trailer=True):
         data = self.services.tmdb_complete("/tv/" + str(int(tmdb_id)), "aggregate_credits,content_ratings,external_ids,videos")
         names = lambda items: [str(i["name"]) for i in items or [] if isinstance(i, dict) and i.get("name")]
         managed = next((m for m in self.services.radarr_movies("tv") if number(m.get("tvdbId")) == number(tvdb_id, -1)), {})
@@ -3391,7 +3468,7 @@ class App:
                 "genre[]": names(data.get("genres")), "studio[]": names(data.get("networks"))[:1],
                 "uniqueid:tvdb": str(tvdb_id or ""), "uniqueid:tmdb": str(data.get("id") or ""), "uniqueid:imdb": (data.get("external_ids") or {}).get("imdb_id") or "",
                 "rating": manager_rating(managed.get("ratings")) or tmdb_rating(data), "actor": tmdb_people((data.get("aggregate_credits") or {}).get("cast"), 30),
-                "trailer": tmdb_trailer(data.get("videos"))}
+                "trailer": self.services.trailer("tv", tmdb_id, data, tvdb_id) if trailer else ""}
 
     @staticmethod
     def episode_details(data, regulars):
@@ -3415,8 +3492,9 @@ class App:
                 if movie.get("override") and own["uniqueid:tmdb"] and own["uniqueid:tmdb"] != str(identity):
                     continue  # the file is about another title than the one chosen in Tag
                 tmdb_id = number(own["uniqueid:tmdb"]) or self.services.tmdb_id(identity, "movie", None if movie.get("override") else movie.get("tmdb_id"))
-                if loaded is None or loaded[0] != tmdb_id:
-                    loaded = (tmdb_id, self.movie_details(tmdb_id))
+                trailer = "trailer" in opened[2]
+                if loaded is None or loaded[0] != tmdb_id or (trailer and not loaded[2]):
+                    loaded = (tmdb_id, self.movie_details(tmdb_id, trailer), trailer)
                 written += self.details_write(movie, root, movie["folder"], name, "movie", opened, loaded[1], self.nfo_label("title"), now)
             return written
         text = self.read_nfo_file(root, movie["folder"], "tvshow.nfo")
@@ -3429,7 +3507,7 @@ class App:
         tmdb_id = number(own.get("uniqueid:tmdb")) or self.services.tmdb_id(identity, "tv")
         opened = self.details_open(root, movie["folder"], "tvshow.nfo", "tvshow", now)
         if opened:
-            written += self.details_write(movie, root, movie["folder"], "tvshow.nfo", "tvshow", opened, self.show_details(tmdb_id, identity), self.nfo_label("title"), now)
+            written += self.details_write(movie, root, movie["folder"], "tvshow.nfo", "tvshow", opened, self.show_details(tmdb_id, identity, "trailer" in opened[2]), self.nfo_label("title"), now)
         folders = self.season_dirs(show)
         numbers = set(folders) | {episode_numbers(p.name)[0] for p in show.iterdir()
                                   if p.suffix.lower() in VIDEO_EXTENSIONS and episode_numbers(p.name)[0] is not None}

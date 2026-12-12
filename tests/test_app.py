@@ -76,6 +76,10 @@ class FakeServices:
                 "originalNetwork": {"name": "Apple TV+"}, "remoteIds": [{"sourceName": "IMDB", "id": "tt0804484"}], "contentRatings": [{"country": "usa", "name": "TV-14"}]}
     def tvdb_translation(self, record, identity):
         return {"series": {"name": "Foundation", "overview": "English overview."}, "episodes": {"name": "The Emperor's Peace", "overview": "Hari Seldon."}}.get(record, {})
+    def trailer(self, kind, tmdb_id, data, tvdb_id=None):
+        self.trailers_asked = getattr(self, "trailers_asked", 0) + 1
+        found = app.tmdb_videos(data.get("videos"))
+        return "plugin://plugin.video.youtube/play/?video_id=" + found[0] if found else ""
     def tmdb_details(self, identity, tmdb_hint=None):
         return {"id": 550, "title": "Fight Club", "original_title": "Fight Club", "release_date": "1999-10-15", "tagline": "Mischief.", "overview": "A ticking bomb.", "runtime": 139,
                 "imdb_id": "tt0137523", "genres": [{"name": "Drama"}], "production_companies": [{"name": "Fox 2000"}], "production_countries": [{"name": "United States of America"}],
@@ -1576,6 +1580,90 @@ class TestTag(unittest.TestCase):
         self.assertIsNone(app.nfo_missing('<?xml version="1.0" encoding="windows-1252"?><movie><title>X</title></movie>', "movie"))
         self.assertEqual(app.manager_rating({"imdb": {"value": 0, "votes": 0}, "rottenTomatoes": {"value": 90}}), [])
         self.assertEqual(app.tmdb_rating({"vote_average": 10, "vote_count": 1}), [])
+
+    def trailer_services(self, **answers):
+        """Real Services; answers: TMDB paths, "tvdb", "radarr" and "gone" (videos YouTube no longer plays)."""
+        services, asked = app.Services(), []
+        services.key_overrides = {"tmdb": "fake", "tvdb": "fake"}
+        def give(name, default):
+            asked.append(name)
+            if isinstance(answers.get(name), Exception):
+                raise answers[name]
+            return answers.get(name, default)
+        services.tmdb = lambda path, query=None: give(path + ("?" + query["include_video_language"] if query else ""), {"results": []})
+        services.tvdb_series = lambda identity: {"trailers": give("tvdb", [])}
+        services.radarr_movies = lambda media_type="movie": give("radarr", [])
+        def request(url, headers=None, limit=0, allowed=None, data=None):
+            for video, status in answers.get("gone", {}).items():
+                if video in url:
+                    raise app.TagError("no", status)
+            return b"{}"
+        services.request = request
+        return services, asked
+
+    def test_trailer_sources_in_order_and_only_videos_that_play(self):
+        def videos(*items):
+            return {"results": [{"site": site, "type": kind, "official": official, "key": key} for key, kind, official, site in items]}
+        link = lambda key: "plugin://plugin.video.youtube/play/?video_id=" + key
+        a, b, c, d = ("AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD")
+        # TMDB's official trailer first, and nothing else is asked then.
+        services, asked = self.trailer_services()
+        data = {"videos": videos((a, "Trailer", False, "YouTube"), (b, "Trailer", True, "YouTube"), (c, "Trailer", True, "Vimeo"))}
+        self.assertEqual((services.trailer("movie", 550, data), asked), (link(b), []))
+        # Private or removed videos are passed over; an outage at YouTube is not the video's fault.
+        services, _ = self.trailer_services(gone={b: 503})
+        self.assertEqual(services.trailer("movie", 550, data), link(a))
+        services, _ = self.trailer_services(gone={b: 502})
+        self.assertEqual(services.trailer("movie", 550, data), link(b))
+        # Movies: Radarr's, then the original language, then a teaser.
+        teaser = {"original_language": "ko", "videos": videos((d, "Teaser", True, "YouTube"), (c, "Clip", True, "YouTube"))}
+        answers = {"radarr": [{"tmdbId": 550, "youTubeTrailerId": a}, {"tmdbId": 1, "youTubeTrailerId": c}], "/movie/550/videos?ko": videos((b, "Trailer", True, "YouTube"))}
+        self.assertEqual(self.trailer_services(**answers)[0].trailer("movie", 550, teaser), link(a))
+        self.assertEqual(self.trailer_services(**answers, gone={a: 404})[0].trailer("movie", 550, teaser), link(b))
+        self.assertEqual(self.trailer_services()[0].trailer("movie", 550, teaser), link(d))
+        self.assertEqual(self.trailer_services()[0].trailer("movie", 550, {"videos": videos((c, "Clip", True, "YouTube"))}), "")
+        # Shows: the first season's, TheTVDB's English one, then later seasons'. Specials are never asked.
+        show = {"original_language": "en", "seasons": [{"season_number": n} for n in (0, 3, 1, 2)], "videos": videos((d, "Teaser", True, "YouTube"))}
+        answers = {"/tv/5/season/1/videos": videos((a, "Trailer", True, "YouTube")), "/tv/5/season/2/videos": videos((c, "Trailer", True, "YouTube")),
+                   "tvdb": [{"language": "ita", "url": "https://www.youtube.com/watch?v=" + d}, {"language": "eng", "url": "https://example.com/" + d}, {"language": "eng", "url": "https://www.youtube.com/watch?v=" + b}]}
+        self.assertEqual(self.trailer_services(**answers)[0].trailer("tv", 5, show, 9), link(a))
+        self.assertEqual(self.trailer_services(**answers, gone={a: 503})[0].trailer("tv", 5, show, 9), link(b))
+        services, asked = self.trailer_services(**{**answers, "/tv/5/season/1/videos": app.TagError("down", 502), "tvdb": app.TagError("down", 502)})
+        self.assertEqual(services.trailer("tv", 5, show, 9), link(c))  # a source that is down doesn't hold up the others
+        self.assertEqual(asked, ["/tv/5/season/1/videos", "tvdb", "/tv/5/season/2/videos"])
+
+    def test_a_new_download_gets_its_trailer_even_when_it_appears_later(self):
+        answers, calls = self.tmdb_answers()
+        trailer, answers["/movie/550"]["videos"] = answers["/movie/550"]["videos"], {"results": []}
+        movie = self.movie(nfo=False)
+        (movie/"movie.nfo").write_text("<movie><title>X</title><uniqueid type='tmdb'>550</uniqueid><trailer>plugin://plugin.video.youtube/play/?video_id=</trailer></movie>")
+        service = self.create_app(auto_fetch=True)
+        service.scan(now=100)
+        service.details_one(now=1000)
+        self.assertIn("video_id=</trailer>", (movie/"movie.nfo").read_text())
+        answers["/movie/550"]["videos"] = trailer
+        service.details_one(now=2000)
+        self.assertEqual(len(calls), 1)  # in a week, not at once
+        service.details_one(now=1000 + 8 * 86400)
+        root = app.nfo_document((movie/"movie.nfo").read_text(), "movie")[1].find("movie")
+        self.assertEqual([t.text for t in root.findall("trailer")], ["plugin://plugin.video.youtube/play/?video_id=abcDEF12345"])
+        asked = self.services.trailers_asked
+        service.details_one(now=1000 + 30 * 86400)
+        self.assertEqual(self.services.trailers_asked, asked)
+
+    def test_update_to_1_12_looks_again_for_trailers_at_once(self):
+        answers, calls = self.tmdb_answers()
+        show = self.series(nfo=False)
+        (show/"tvshow.nfo").write_text("<tvshow><title>Foundation</title><uniqueid type='tvdb'>366972</uniqueid></tvshow>")
+        service = self.create_app(auto_fetch=True, tv_root=self.tv)
+        service.scan(now=100); service.details_one(now=1000)
+        self.assertNotIn("<trailer>", (show/"tvshow.nfo").read_text())
+        answers["/tv/93740"]["videos"] = {"results": [{"site": "YouTube", "type": "Trailer", "key": "abcDEF12345"}]}
+        service.db.execute("PRAGMA user_version=2"); service.db.commit()
+        service.close(); self.application = None
+        service = self.create_app(auto_fetch=True, tv_root=self.tv)
+        service.scan(now=2000); service.details_one(now=2100)
+        self.assertIn("video_id=abcDEF12345</trailer>", (show/"tvshow.nfo").read_text())
 
     def test_episode_matching(self):
         episodes = [{"episode_number": n, "name": name, "air_date": date} for n, name, date in ((1, "Pilot", "2020-01-01"), (2, "Second", "2020-01-01"), (3, "Episode 3", "2020-01-08"))]
