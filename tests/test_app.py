@@ -1325,6 +1325,144 @@ class TestTag(unittest.TestCase):
         service.settings["intro_first"] = ["zoo (2015)", "Middle (2018)", "Not here"]
         self.assertEqual(names(), ["Zoo (2015)", "Middle (2018)", "Alpha (2020)", "Beta (2019)"])
 
+    # ----- 1.10.0: completing existing NFOs -----
+    def tmdb_answers(self):
+        def person(name, role, **extra):
+            return {"name": name, "character": role, "profile_path": "/face1.jpg", **extra}
+        season = {"credits": {"cast": [person("Jared Harris", "Hari Seldon")]}, "episodes": [
+            {"id": 9001, "episode_number": 1, "name": "The Emperor's Peace", "air_date": "2021-09-24", "overview": "TMDB plot.", "runtime": 69, "vote_average": 7.64, "vote_count": 90,
+             "crew": [{"name": "Rupert Sanders", "job": "Director", "department": "Directing"}, {"name": "Josh Friedman", "job": "Writer", "department": "Writing"}],
+             "guest_stars": [person("Guest One", "Pilot"), person("Jared Harris", "again")]},
+            {"id": 9002, "episode_number": 2, "name": "Something Else Entirely", "air_date": "2021-10-30", "overview": "Wrong episode.", "runtime": 50, "vote_average": 9, "vote_count": 90, "crew": [], "guest_stars": []}]}
+        answers = {
+            "/movie/550": {**self.services.tmdb_details(550), "status": "Released", "vote_average": 8.43, "vote_count": 30000, "belongs_to_collection": {"id": 5, "name": "Club & Co Collection"},
+                           "videos": {"results": [{"site": "YouTube", "type": "Trailer", "official": True, "key": "abcDEF12345"}]},
+                           "credits": {"crew": self.services.tmdb_details(550)["credits"]["crew"], "cast": [person("Edward Norton", "Narrator"), person("Brad Pitt", "Tyler <Durden>")]}},
+            "/tv/93740": {"id": 93740, "name": "Foundation", "original_name": "Foundation", "first_air_date": "2021-09-24", "overview": "x", "status": "Returning Series", "networks": [{"name": "Apple TV+"}],
+                          "genres": [{"name": "Drama"}], "vote_average": 7.7, "vote_count": 900, "external_ids": {"imdb_id": "tt0804484"}, "content_ratings": {"results": [{"iso_3166_1": "US", "rating": "TV-14"}]},
+                          "aggregate_credits": {"cast": [{"name": "Jared Harris", "roles": [{"character": "Hari Seldon"}], "profile_path": None}]}},
+            "/tv/93740/season/1": season}
+        calls = []
+        def complete(path, extra):
+            calls.append(path)
+            if isinstance(answers.get(path), Exception):
+                raise answers[path]
+            if path not in answers:
+                raise app.TagError("none", 404)
+            return json.loads(json.dumps(answers[path]))
+        self.services.tmdb_key, self.services.tmdb_complete = "fake", complete
+        self.services.tmdb_id = lambda identity, media_type="movie", tmdb_hint=None: 93740 if media_type == "tv" else 550
+        return answers, calls
+
+    def test_details_are_added_to_a_movie_nfo_and_nothing_in_it_changes(self):
+        answers, calls = self.tmdb_answers()
+        movie = self.movie(nfo=False)
+        before = ('<?xml version="1.0" encoding="UTF-8"?>\n<movie>\n<title>My own title</title><!-- mine --><plot><![CDATA[Mine & only <mine>]]></plot><genre>Cult</genre><tagline />'
+                  '<uniqueid type="tmdb" default="true">550</uniqueid><uniqueid type="imdb"/><rating>0</rating><fileinfo><streamdetails><video><width>3840</width></video></streamdetails></fileinfo></movie>\nhttps://example.com/kept\n')
+        (movie/"movie.nfo").write_text(before)
+        (movie/"Scene.nfo").write_text("General\nDuration : 1 h\n")
+        (movie/"poster.jpg").write_bytes(jpeg()); (movie/"fanart.jpg").write_bytes(jpeg()); (movie/"clearlogo.png").write_bytes(png())
+        self.services.existing = [{"path": "/movies/Example (2020)", "tmdbId": 550, "ratings": {"imdb": {"value": 8.8, "votes": 2400000}, "tmdb": {"value": 8.438, "votes": 30000}, "rottenTomatoes": {"value": 81}}}]
+        service = self.create_app(auto_fetch=True)
+        service.scan(now=100)
+        self.assertFalse(service.details_one(now=110))  # still settling
+        self.assertTrue(service.details_one(now=1000))
+        text = (movie/"movie.nfo").read_text()
+        root = app.nfo_document(text, "movie")[1].find("movie")
+        self.assertEqual((root.findtext("title"), root.findtext("plot"), [g.text for g in root.findall("genre")]), ("My own title", "Mine & only <mine>", ["Cult"]))
+        self.assertIn("<!-- mine -->", text); self.assertIn("https://example.com/kept", text); self.assertIn("<width>3840</width>", text)
+        self.assertEqual([(a.findtext("name"), a.findtext("role")) for a in root.findall("actor")], [("Edward Norton", "Narrator"), ("Brad Pitt", "Tyler <Durden>")])
+        self.assertEqual([r.text for r in root.findall("rating")], ["8.8"])  # IMDb, which Cove reads
+        self.assertEqual([(r.get("name"), r.get("default"), r.findtext("value")) for r in root.findall("ratings/rating")],
+                         [("imdb", "true", "8.8"), ("themoviedb", None, "8.4"), ("tomatometerallcritics", None, "81")])
+        self.assertEqual((root.findtext("tagline"), root.findtext("runtime"), root.findtext("mpaa"), root.findtext("set/name"), root.findtext("director")), ("Mischief.", "139", "R", "Club & Co Collection", "David Fincher"))
+        self.assertEqual([(u.get("type"), u.text) for u in root.findall("uniqueid")], [("tmdb", "550"), ("imdb", "tt0137523")])
+        self.assertEqual((movie/"Scene.nfo").read_text(), "General\nDuration : 1 h\n")
+        item = service.library()["movies"][0]["id"]
+        versions = service.backups(item, "nfo")["versions"]
+        self.assertEqual(service.read_backup(item, "nfo", versions[0]["name"]).decode(), before)
+        # Nothing left to add: later passes change nothing and don't ask again.
+        stamp, asked = app.file_version(movie/"movie.nfo"), len(calls)
+        service.scan(now=1100); service.details_one(now=2000); service.scan(now=2100); service.details_one(now=99999999)
+        self.assertEqual((app.file_version(movie/"movie.nfo"), len(calls)), (stamp, asked))
+        # One detail taken out by hand stays out; a file another program wrote anew is completed again.
+        (movie/"movie.nfo").write_text(app.update_nfo(text, "movie", {"tagline": ""}))
+        service.scan(now=3000); service.details_one(now=4000)
+        self.assertNotIn("Mischief.", (movie/"movie.nfo").read_text())
+        (movie/"movie.nfo").write_text(before)
+        service.scan(now=5000); service.details_one(now=6000)
+        self.assertIn("Brad Pitt", (movie/"movie.nfo").read_text())
+        # An earlier version restored on purpose stays.
+        service.restore(item, "nfo", versions[0]["name"])
+        service.scan(now=7000); service.details_one(now=8000)
+        self.assertEqual((movie/"movie.nfo").read_text(), before)
+
+    def test_details_for_shows_and_only_confirmed_episodes(self):
+        answers, calls = self.tmdb_answers()
+        show = self.series(nfo=False)
+        (show/"tvshow.nfo").write_text("<tvshow><title>Foundation</title><plot>Mine</plot><uniqueid type='tvdb'>366972</uniqueid></tvshow>")
+        season = show/"Season 01"
+        for episode, title, aired in ((1, "The Emperors Peace", "2021-09-24"), (2, "Preparing to Live", "2021-09-25")):
+            (season/("S01E%02d.mkv" % episode)).write_bytes(b"e")
+            (season/("S01E%02d.nfo" % episode)).write_text("<episodedetails><title>%s</title><season>1</season><episode>%d</episode><aired>%s</aired></episodedetails>" % (title, episode, aired))
+        (season/"S01E03.mkv").write_bytes(b"e")
+        double = "<episodedetails><title>A</title><episode>3</episode></episodedetails><episodedetails><title>B</title><episode>4</episode></episodedetails>"
+        (season/"S01E03.nfo").write_text(double)
+        self.services.existing = [{"path": "/tv/Foundation (2021)", "tvdbId": 366972, "ratings": {"value": 7.6, "votes": 200000}}]
+        service = self.create_app(auto_fetch=True, tv_root=self.tv)
+        service.scan(now=100)
+        unconfirmed = (season/"S01E02.nfo").read_text()
+        self.assertTrue(service.details_one(now=1000))
+        root = app.nfo_document((show/"tvshow.nfo").read_text(), "tvshow")[1].find("tvshow")
+        self.assertEqual((root.findtext("plot"), root.findtext("rating"), root.findtext("status"), root.findtext("mpaa"), root.findtext("actor/role")), ("Mine", "7.6", "Continuing", "TV-14", "Hari Seldon"))
+        self.assertEqual(root.find("ratings/rating").get("name"), "imdb")
+        root = app.nfo_document((season/"S01E01.nfo").read_text(), "episodedetails")[1].find("episodedetails")
+        self.assertEqual((root.findtext("title"), root.findtext("plot"), root.findtext("runtime"), root.findtext("director"), root.findtext("credits"), root.findtext("rating")),
+                         ("The Emperors Peace", "TMDB plot.", "69", "Rupert Sanders", "Josh Friedman", "7.6"))
+        self.assertEqual([a.findtext("name") for a in root.findall("actor")], ["Jared Harris", "Guest One"])
+        self.assertEqual((season/"S01E02.nfo").read_text(), unconfirmed)  # TMDB's episode 2 is another episode
+        self.assertEqual((season/"S01E03.nfo").read_text(), double)
+        asked = len(calls)
+        service.scan(now=1100); service.details_one(now=2000)
+        self.assertEqual(len(calls), asked)  # looked for again in a week, not at once
+        service.details_one(now=1000 + 8 * 86400)
+        self.assertGreater(len(calls), asked)
+
+    def test_details_wait_for_an_outage_respect_settings_and_leave_odd_files(self):
+        answers, calls = self.tmdb_answers()
+        good, answers["/movie/550"] = answers["/movie/550"], app.TagError("down", 502)
+        movie = self.movie(nfo=False)
+        original = "<movie><title>X</title><uniqueid type='tmdb'>550</uniqueid></movie>"
+        (movie/"movie.nfo").write_text(original)
+        service = self.create_app(auto_fetch=True)
+        service.scan(now=100)
+        service.save_settings({"details": False})
+        self.assertFalse(service.details_one(now=1000))
+        with self.assertRaises(app.TagError):
+            service.save_settings({"details": "yes"})
+        service.save_settings({"details": True, "auto_fill": False})
+        self.assertFalse(service.details_one(now=1000))
+        service.save_settings({"auto_fill": True})
+        self.assertTrue(service.details_one(now=1000))
+        self.assertEqual((movie/"movie.nfo").read_text(), original)
+        self.assertFalse(service.details_one(now=1001))  # waits before trying again
+        answers["/movie/550"] = good
+        self.assertTrue(service.details_one(now=2000))
+        self.assertIn("<value>8.4</value>", (movie/"movie.nfo").read_text())  # no Radarr: TMDB's rating
+        self.assertEqual(service.public_settings()["details_counts"]["files"], 1)
+        self.assertIsNone(app.nfo_missing('<?xml version="1.0" encoding="windows-1252"?><movie><title>X</title></movie>', "movie"))
+        self.assertEqual(app.manager_rating({"imdb": {"value": 0, "votes": 0}, "rottenTomatoes": {"value": 90}}), [])
+        self.assertEqual(app.tmdb_rating({"vote_average": 10, "vote_count": 1}), [])
+
+    def test_episode_matching(self):
+        episodes = [{"episode_number": n, "name": name, "air_date": date} for n, name, date in ((1, "Pilot", "2020-01-01"), (2, "Second", "2020-01-01"), (3, "Episode 3", "2020-01-08"))]
+        match = lambda n, title, aired: (app.match_episode(episodes, (1, n), title, aired) or {}).get("episode_number")
+        self.assertEqual(match(1, "Pilot", None), 1)
+        self.assertEqual(match(1, "Second", "2020-01-01"), 2)  # numbered differently: the title decides
+        self.assertIsNone(match(2, "Unknown", "2020-01-01"))  # two episodes that day
+        self.assertEqual(match(9, "Episode 9", "2020-01-08"), 3)  # the only one that day
+        self.assertIsNone(match(4, "Episode 4", "2020-02-01"))
+
     def test_edl_reader(self):
         path = self.base/"x.edl"
         path.write_text("5 9 0\n61.5\t120.25\t3\n")

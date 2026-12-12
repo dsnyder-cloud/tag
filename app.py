@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import difflib
 import io
 import hashlib
 import html
@@ -32,7 +33,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.9.2"
+VERSION = "1.10.0"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -270,6 +271,192 @@ def update_nfo(text, tag, fields):
     ET.indent(element, "  ")
     inner = (wrapper.text or "") + "".join(ET.tostring(child, encoding="unicode") for child in wrapper)
     return before + inner + (after if after.strip() else "\n")
+
+
+# 1.10.0: what Tag adds to an NFO that lacks it. Only ever added: a value that is already there is never changed.
+NFO_COMPLETE = {
+    "movie": ["originaltitle", "year", "premiered", "tagline", "plot", "runtime", "mpaa", "genre[]", "studio[]", "country[]", "director[]",
+              "credits[]", "uniqueid:tmdb", "uniqueid:imdb", "rating", "actor", "set", "status", "trailer"],
+    "tvshow": ["originaltitle", "year", "premiered", "plot", "mpaa", "status", "genre[]", "studio[]", "uniqueid:tvdb", "uniqueid:tmdb",
+               "uniqueid:imdb", "rating", "actor", "enddate", "trailer"],
+    "episodedetails": ["aired", "plot", "runtime", "director[]", "credits[]", "uniqueid:tmdb", "rating", "actor"],
+}
+# Many titles never have these, so on their own they are no reason to keep asking TMDB.
+NFO_OPTIONAL = {"set", "trailer", "tagline", "enddate", "originaltitle", "country[]"}
+MIN_VOTES = 5  # a TMDB score from fewer votes says too little
+
+
+def positive(value):
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def nfo_has_rating(element):
+    return positive(element.findtext("rating")) or any(positive(r.findtext("value")) for r in element.findall("ratings/rating"))
+
+
+def nfo_missing(text, tag):
+    """The NFO_COMPLETE names this NFO lacks. None: not a file Tag completes (another encoding, or several episodes in one)."""
+    declared = re.search(r"<\?xml[^>]*encoding=[\"']([^\"']+)", text[:300])
+    if "\ufffd" in text or (declared and declared.group(1).lower().replace("-", "") not in {"utf8", "usascii", "ascii"}):
+        return None
+    wrapper = nfo_document(text, tag)[1]
+    if len(wrapper.findall(tag)) != 1:
+        return None
+    element, fields, missing = wrapper.find(tag), nfo_fields(text, tag), []
+    for name in NFO_COMPLETE[tag]:
+        if name in fields:
+            there = bool(fields[name])
+        elif name == "rating":
+            there = nfo_has_rating(element)
+        elif name == "actor":
+            there = any((a.findtext("name") or "").strip() for a in element.findall("actor"))
+        elif name == "set":
+            there = any("".join(x.itertext()).strip() for x in element.findall("set"))
+        else:
+            there = bool((element.findtext(name) or "").strip())
+        if not there:
+            missing.append(name)
+    return missing
+
+
+def nfo_contents(text, tag):
+    """Everything an NFO says, element by element, whatever its spacing. Empty elements and zero ratings say nothing."""
+    result = []
+    for child in nfo_document(text, tag)[1].find(tag):
+        if isinstance(child.tag, str):
+            if not "".join(child.itertext()).strip() and (child.tag in {"uniqueid", "set"} or not any(x.attrib for x in child.iter())):
+                continue
+            if child.tag in {"rating", "ratings"} and not positive(child.text) and not any(positive(r.findtext("value")) for r in child.findall("rating")):
+                continue
+        copy = ET.fromstring(ET.tostring(child, encoding="unicode").strip()) if isinstance(child.tag, str) else None
+        result.append(ET.canonicalize(ET.tostring(copy, encoding="unicode"), strip_text=True) if copy is not None else "<!--" + (child.text or "") + "-->")
+    return result
+
+
+def complete_nfo(text, tag, details, skip=()):
+    """(new text, names added): details' values for whatever the NFO lacks. Nothing that is there is changed, and that
+    is checked on the result before it is returned."""
+    missing = [name for name in nfo_missing(text, tag) or [] if name not in skip and details.get(name) not in (None, "", [])]
+    result, added = text, []
+    for name in missing:
+        if name in NFO_FIELDS[tag]:
+            try:  # a provider value Tag's checks would refuse is left out, not fatal
+                result = update_nfo(result, tag, {name: details[name]})
+                added.append(name)
+            except TagError:
+                pass
+    before, wrapper, after = nfo_document(result, tag)
+    element = wrapper.find(tag)
+    def clean(value):
+        return CONTROL_CHARACTERS.sub("", str(value)).strip()[:500]
+    def add(parent, name, value, /, **attributes):
+        new = ET.SubElement(parent, name, {k: str(v) for k, v in attributes.items()})
+        if value is not None:
+            new.text = clean(value)
+        return new
+    for name in missing:
+        if name in NFO_FIELDS[tag]:
+            continue
+        for old in element.findall(name) + (element.findall("ratings") if name == "rating" else []):  # empty ones only: name is missing
+            element.remove(old)
+        if name == "rating":
+            add(element, "rating", details["rating"][0]["value"])  # players that know one rating read this: the first choice
+            ratings = add(element, "ratings", None)
+            for index, item in enumerate(details["rating"]):
+                entry = add(ratings, "rating", None, name=item["name"], max=item.get("max", 10), **({"default": "true"} if not index else {}))
+                add(entry, "value", item["value"])
+                if item.get("votes"):
+                    add(entry, "votes", item["votes"])
+        elif name == "actor":
+            for index, person in enumerate(details["actor"]):
+                entry = add(element, "actor", None)
+                add(entry, "name", person["name"])
+                if person.get("role"):
+                    add(entry, "role", person["role"])
+                add(entry, "order", index)
+                if person.get("thumb"):
+                    add(entry, "thumb", person["thumb"])
+        elif name == "set":
+            entry = add(element, "set", None, **({"tmdbcolid": details["set"]["id"]} if details["set"].get("id") else {}))
+            add(entry, "name", details["set"]["name"])
+        else:
+            add(element, name, details[name])
+        added.append(name)
+    if not added:
+        return text, []
+    ET.indent(element, "  ")
+    result = before + (wrapper.text or "") + "".join(ET.tostring(child, encoding="unicode") for child in wrapper) + (after if after.strip() else "\n")
+    remaining = iter(nfo_contents(result, tag))
+    if not all(item in remaining for item in nfo_contents(text, tag)) or set(added) & set(nfo_missing(result, tag)):
+        raise TagError("The NFO could not be completed without changing it.", 409)
+    return result, added
+
+
+def tmdb_people(cast, limit):
+    """Actors in billing order, once each: [{"name", "role", "thumb"}]."""
+    result, seen = [], set()
+    for person in cast or []:
+        if not isinstance(person, dict) or not person.get("name") or person["name"] in seen:
+            continue
+        seen.add(person["name"])
+        role = person.get("character") or next((r.get("character") for r in person.get("roles") or [] if r.get("character")), "")
+        path = str(person.get("profile_path") or "")
+        result.append({"name": person["name"], "role": role, "thumb": "https://image.tmdb.org/t/p/original" + path if re.fullmatch(r"/[A-Za-z0-9_-]+\.\w{3,4}", path) else ""})
+        if len(result) >= limit:
+            break
+    return result
+
+
+def tmdb_rating(data):
+    if not positive(data.get("vote_average")) or number(data.get("vote_count")) < MIN_VOTES:
+        return []
+    return [{"name": "themoviedb", "value": round(float(data["vote_average"]), 1), "votes": number(data.get("vote_count"))}]
+
+
+def tmdb_trailer(videos):
+    found = [v for v in (videos or {}).get("results") or [] if isinstance(v, dict) and v.get("site") == "YouTube" and v.get("type") == "Trailer"
+             and re.fullmatch(r"[A-Za-z0-9_-]{6,20}", str(v.get("key") or ""))]
+    found.sort(key=lambda v: not v.get("official"))
+    return "plugin://plugin.video.youtube/play/?video_id=" + found[0]["key"] if found else ""
+
+
+def crew_names(crew, test, limit=10):
+    return list(dict.fromkeys(str(c["name"]) for c in crew or [] if isinstance(c, dict) and c.get("name") and test(c)))[:limit]
+
+
+def manager_rating(ratings):
+    """Radarr's ratings ({"imdb": {"value", "votes"}, …}) or Sonarr's (one {"value", "votes"}, which is IMDb's), IMDb first."""
+    ratings = ratings if isinstance(ratings, dict) else {}
+    if "value" in ratings:
+        ratings = {"imdb": ratings}
+    result = []
+    for key, name, most in (("imdb", "imdb", 10), ("tmdb", "themoviedb", 10), ("rottenTomatoes", "tomatometerallcritics", 100)):
+        item = ratings.get(key)
+        if not isinstance(item, dict) or not positive(item.get("value")) or float(item["value"]) > most or (key == "tmdb" and number(item.get("votes")) < MIN_VOTES):
+            continue
+        value = round(float(item["value"]), 1)
+        result.append({"name": name, "value": int(value) if most == 100 else value, "votes": number(item.get("votes")), "max": most})
+    return result if result and result[0]["name"] != "tomatometerallcritics" else []
+
+
+def match_episode(episodes, numbers, title, aired):
+    """TMDB's record of one episode, only when its title or date confirms it: TMDB and TheTVDB number some shows differently."""
+    episodes = [e for e in episodes or [] if isinstance(e, dict)]
+    generic = lambda value: not value or bool(re.fullmatch(r"(?:episode|part|chapter|tba|tbd)? ?\d*", value))
+    wanted = normalized(title or "")
+    same = next((e for e in episodes if number(e.get("episode_number"), -1) == numbers[1]), None)
+    if same:
+        name = normalized(same.get("name") or "")
+        if wanted and (name == wanted or (not generic(wanted) and difflib.SequenceMatcher(None, name, wanted).ratio() >= 0.8)):
+            return same
+    titled = [e for e in episodes if not generic(wanted) and normalized(e.get("name") or "") == wanted]
+    if len(titled) == 1:
+        return titled[0]
+    dated = [e for e in episodes if aired and e.get("air_date") == aired]
+    return dated[0] if len(dated) == 1 and not titled else None
 
 
 def nfo_summary(path):
@@ -958,6 +1145,10 @@ class Services:
         path = "/movie/" + str(self.tmdb_id(identity, "movie", tmdb_hint))
         return self.cached(("tmdb", path, "details"), lambda: self.tmdb(path, {"append_to_response": "credits,release_dates"}))
 
+    # 1.10.0: details for completing NFOs. Not cached: these answers are large and each is used once.
+    def tmdb_complete(self, path, extra):
+        return self.tmdb(path, {"append_to_response": extra})
+
     def tmdb_fanart(self, identity, media_type="movie", tmdb_hint=None):
         return tmdb_backdrops(self.tmdb_images(identity, media_type, tmdb_hint))
 
@@ -1624,6 +1815,8 @@ class App:
         self.db.execute("CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, created REAL NOT NULL, data TEXT NOT NULL)")
         # 1.8.0: what Tag knows about each TV episode's intro (keyed by the video's full path).
         self.db.execute("CREATE TABLE IF NOT EXISTS intros (path TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        # 1.10.0: what Tag added to each existing NFO (keyed by its full path) and when to look for the rest again.
+        self.db.execute("CREATE TABLE IF NOT EXISTS details (path TEXT PRIMARY KEY, data TEXT NOT NULL)")
         self.db.commit()
         self.lock = threading.RLock()
         self.scan_lock = threading.Lock()
@@ -1676,6 +1869,11 @@ class App:
         """Settings › TV intros (on unless turned off): mark each episode's intro in an .edl file beside it."""
         return self.settings.get("intros", True) is not False
 
+    @property
+    def details_on(self):
+        """Settings › Complete existing NFOs (on unless turned off): add what an NFO lacks, changing nothing in it."""
+        return self.settings.get("details", True) is not False
+
     def apply_settings(self):
         self.interval = max(10, number(self.settings.get("scan_seconds"), self.default_interval))
         keys = self.settings.get("keys") if isinstance(self.settings.get("keys"), dict) else {}
@@ -1701,6 +1899,7 @@ class App:
         files = getattr(self.services, "key_files", {})
         return {"libraries": [{"path": str(path), "type": media_type, "available": path.is_dir() and not path.is_symlink()} for path, media_type, _ in self.libraries()],
                 "scan_seconds": self.interval, "media_base": str(self.media_base), "auto_fill": self.settings.get("auto_fill", True) is not False,
+                "details": self.details_on, "details_counts": self.details_counts(),
                 "intros": self.intros_on, "intro_counts": self.intro_counts(), "listening": listening_available(), "listening_end": credits_listening_available(),
                 "keys": {name: {"saved": bool(keys.get(name)), "file": bool(read_secret(files.get(name)))} for name in KEY_NAMES}}
 
@@ -1734,6 +1933,10 @@ class App:
             if not isinstance(body["auto_fill"], bool):
                 raise TagError("Choose on or off for automatic filling.")
             settings["auto_fill"] = body["auto_fill"]
+        if "details" in body:
+            if not isinstance(body["details"], bool):
+                raise TagError("Choose on or off for completing NFOs.")
+            settings["details"] = body["details"]
         if "intros" in body:
             if not isinstance(body["intros"], bool):
                 raise TagError("Choose on or off for TV intros.")
@@ -2367,6 +2570,9 @@ class App:
                 text = data.decode("utf-8-sig", errors="replace")
                 nfo_document(text, self.nfo_target(movie, level or "title", season, episode)[3])
                 install_file(root, folder, target, self.data_dir, movie["id"], data, label)
+                # An earlier version chosen on purpose stays as it is: details added before are not added again.
+                path = Path(root) / folder / target
+                self.details_put(path, {**self.details_get(path), "kept": True})
             else:
                 install_jpeg(root, folder, target, self.data_dir, movie["id"], data, label)
                 if ART_KINDS[kind]["level"] == "title":
@@ -2767,6 +2973,11 @@ class App:
                 return "exists"
             if not install_file(root, folder, name, self.data_dir, movie["id"], data, "nfo-auto", create_only=True):
                 return "exists"
+            # The new file has the basics: cast, ratings and the rest are added next.
+            self.db.execute("DELETE FROM details WHERE path=?", (str(root / folder / name),))
+            current = self.get(movie["id"])
+            current["details_next"] = 0
+            self._save(current)
         return True
 
     def fill(self, movie):
@@ -2930,6 +3141,205 @@ class App:
         self.wake.set()
         return {"titles": len(affected), "logos": logos, "assets": assets, "waiting_for_match": waiting_match, "already_working": busy,
                 "batch": batch["id"] if batch else None}
+
+    # ----- Complete existing NFOs (1.10.0): add cast, ratings and other details a file lacks; never change what it has -----
+    DETAILS_RECHECK = 7 * 24 * 3600
+
+    def details_get(self, path):
+        with self.lock:
+            row = self.db.execute("SELECT data FROM details WHERE path=?", (str(path),)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def details_put(self, path, data):
+        with self.lock:
+            self.db.execute("INSERT INTO details(path,data) VALUES(?,?) ON CONFLICT(path) DO UPDATE SET data=excluded.data", (str(path), json.dumps(data)))
+            self.db.commit()
+
+    def details_counts(self):
+        with self.lock:
+            rows = [json.loads(row[0]) for row in self.db.execute("SELECT data FROM details")]
+            waiting = sum(1 for m in self._all() if m.get("active", True) and m.get("has_nfo") and not m.get("details_checked"))
+        return {"files": sum(bool(row.get("added")) for row in rows), "titles_waiting": waiting}
+
+    def details_open(self, root, folder, name, tag, now):
+        """(text, file version, names to look for) of an NFO that lacks something and is due; None otherwise."""
+        path = Path(root) / folder / name
+        version = file_version(path)
+        if not version:
+            return None
+        state = self.details_get(path)
+        try:
+            text = self.read_nfo_file(Path(root), folder, name)
+            missing = nfo_missing(text, tag) if text is not None else None
+        except TagError:
+            return None  # a media report or damaged XML: left alone
+        added = state.get("added", [])
+        if missing and len(added) > 1 and set(added) <= set(missing) and not state.get("kept"):
+            state = {}  # another program wrote the file anew: it gets its details again
+            self.details_put(path, state)
+        # Something Tag added once and someone took out again stays out.
+        wanted = [n for n in missing or [] if n not in state.get("added", [])]
+        if not set(wanted) - NFO_OPTIONAL and state:
+            return None
+        if not wanted or state.get("next", 0) > now:
+            return None
+        return text, version, wanted
+
+    def details_write(self, movie, root, folder, name, tag, opened, details, label, now):
+        """Add details to one opened NFO (its old version is kept in Earlier versions). True when the file was written."""
+        text, version, wanted = opened
+        path = Path(root) / folder / name
+        state = self.details_get(path)
+        result, added = complete_nfo(text, tag, details, skip=state.get("added", []))
+        if added:
+            data = result.encode("utf-8")
+            if len(data) > MAX_NFO_BYTES:
+                return False
+            with self.lock:
+                install_file(root, folder, name, self.data_dir, movie["id"], data, label, expected=version)
+        tries = state.get("tries", 0) + 1
+        left = [n for n in wanted if n not in added]
+        self.details_put(path, {**state, "added": state.get("added", []) + added, "missing": left, "tries": tries,
+                                "next": now + (self.DETAILS_RECHECK if tries < 5 else 30 * 24 * 3600)})
+        return bool(added)
+
+    def movie_details(self, tmdb_id):
+        data = self.services.tmdb_complete("/movie/" + str(int(tmdb_id)), "credits,release_dates,videos")
+        crew, cast = (data.get("credits") or {}).get("crew"), (data.get("credits") or {}).get("cast")
+        names = lambda items: [str(i["name"]) for i in items or [] if isinstance(i, dict) and i.get("name")]
+        certification = next((r["certification"] for c in (data.get("release_dates") or {}).get("results") or [] if c.get("iso_3166_1") == "US"
+                              for r in c.get("release_dates") or [] if r.get("certification")), "")
+        managed = next((m for m in self.services.radarr_movies("movie") if number(m.get("tmdbId")) == int(tmdb_id)), {})
+        collection = data.get("belongs_to_collection") or {}
+        return {"originaltitle": data.get("original_title"), "year": str(data.get("release_date") or "")[:4], "premiered": data.get("release_date"),
+                "tagline": data.get("tagline"), "plot": data.get("overview"), "runtime": str(data.get("runtime") or ""), "mpaa": certification,
+                "genre[]": names(data.get("genres")), "studio[]": names(data.get("production_companies"))[:3], "country[]": names(data.get("production_countries")),
+                "director[]": crew_names(crew, lambda c: c.get("job") == "Director"), "credits[]": crew_names(crew, lambda c: c.get("department") == "Writing", 6),
+                "uniqueid:tmdb": str(data.get("id") or ""), "uniqueid:imdb": data.get("imdb_id") or "",
+                "rating": manager_rating(managed.get("ratings")) or tmdb_rating(data), "actor": tmdb_people(cast, 30),
+                "set": {"name": collection["name"], "id": collection.get("id")} if collection.get("name") else None,
+                "status": data.get("status"), "trailer": tmdb_trailer(data.get("videos"))}
+
+    def show_details(self, tmdb_id, tvdb_id):
+        data = self.services.tmdb_complete("/tv/" + str(int(tmdb_id)), "aggregate_credits,content_ratings,external_ids,videos")
+        names = lambda items: [str(i["name"]) for i in items or [] if isinstance(i, dict) and i.get("name")]
+        managed = next((m for m in self.services.radarr_movies("tv") if number(m.get("tvdbId")) == number(tvdb_id, -1)), {})
+        ended = data.get("status") in {"Ended", "Canceled"}
+        return {"originaltitle": data.get("original_name"), "year": str(data.get("first_air_date") or "")[:4], "premiered": data.get("first_air_date"), "plot": data.get("overview"),
+                "mpaa": next((r.get("rating") for r in (data.get("content_ratings") or {}).get("results") or [] if r.get("iso_3166_1") == "US" and r.get("rating")), ""),
+                "status": {"Returning Series": "Continuing", "Canceled": "Ended"}.get(data.get("status"), data.get("status")), "enddate": data.get("last_air_date") if ended else "",
+                "genre[]": names(data.get("genres")), "studio[]": names(data.get("networks"))[:1],
+                "uniqueid:tvdb": str(tvdb_id or ""), "uniqueid:tmdb": str(data.get("id") or ""), "uniqueid:imdb": (data.get("external_ids") or {}).get("imdb_id") or "",
+                "rating": manager_rating(managed.get("ratings")) or tmdb_rating(data), "actor": tmdb_people((data.get("aggregate_credits") or {}).get("cast"), 30),
+                "trailer": tmdb_trailer(data.get("videos"))}
+
+    @staticmethod
+    def episode_details(data, regulars):
+        crew = data.get("crew")
+        return {"aired": data.get("air_date"), "plot": data.get("overview"), "runtime": str(data.get("runtime") or ""),
+                "director[]": crew_names(crew, lambda c: c.get("job") == "Director"), "credits[]": crew_names(crew, lambda c: c.get("department") == "Writing", 6),
+                "uniqueid:tmdb": str(data.get("id") or ""), "rating": tmdb_rating(data), "actor": tmdb_people(list(regulars or []) + list(data.get("guest_stars") or []), 30)}
+
+    def details_title(self, movie, now):
+        """Complete one title's NFOs. Returns the number of files written."""
+        identity, _ = self.resolve(movie)
+        root, show = self.show_dir(movie)
+        movie_id, tv, written = movie["id"], movie.get("media_type") == "tv", 0
+        if not tv:
+            loaded = None
+            for name in self.nfo_target(movie, "title")[4]:
+                opened = self.details_open(root, movie["folder"], name, "movie", now)
+                if not opened:
+                    continue
+                own = nfo_fields(opened[0], "movie")
+                if movie.get("override") and own["uniqueid:tmdb"] and own["uniqueid:tmdb"] != str(identity):
+                    continue  # the file is about another title than the one chosen in Tag
+                tmdb_id = number(own["uniqueid:tmdb"]) or self.services.tmdb_id(identity, "movie", None if movie.get("override") else movie.get("tmdb_id"))
+                if loaded is None or loaded[0] != tmdb_id:
+                    loaded = (tmdb_id, self.movie_details(tmdb_id))
+                written += self.details_write(movie, root, movie["folder"], name, "movie", opened, loaded[1], self.nfo_label("title"), now)
+            return written
+        text = self.read_nfo_file(root, movie["folder"], "tvshow.nfo")
+        try:
+            own = nfo_fields(text, "tvshow") if text else {}
+        except TagError:
+            own = {}
+        if own.get("uniqueid:tvdb") and own["uniqueid:tvdb"] != str(identity):
+            return 0
+        tmdb_id = number(own.get("uniqueid:tmdb")) or self.services.tmdb_id(identity, "tv")
+        opened = self.details_open(root, movie["folder"], "tvshow.nfo", "tvshow", now)
+        if opened:
+            written += self.details_write(movie, root, movie["folder"], "tvshow.nfo", "tvshow", opened, self.show_details(tmdb_id, identity), self.nfo_label("title"), now)
+        folders = self.season_dirs(show)
+        numbers = set(folders) | {episode_numbers(p.name)[0] for p in show.iterdir()
+                                  if p.suffix.lower() in VIDEO_EXTENSIONS and episode_numbers(p.name)[0] is not None}
+        for season in sorted(numbers, key=lambda n: (n == 0, n)):
+            data = None
+            for video in self.season_videos(show, folders, season):
+                if self.stop_event.is_set():
+                    return written
+                folder, name = str(video.parent.relative_to(root)), video.stem + ".nfo"
+                opened = self.details_open(root, folder, name, "episodedetails", now)
+                if not opened:
+                    continue
+                own = nfo_fields(opened[0], "episodedetails")
+                at = (number(own["season"], -1), number(own["episode"], -1))
+                if at[0] != season or at[1] < 0:
+                    at = episode_numbers(video.name)
+                if at[0] != season:
+                    continue
+                if data is None:
+                    try:
+                        data = self.services.tmdb_complete("/tv/" + str(int(tmdb_id)) + "/season/" + str(int(season)), "credits")
+                    except TagError as exc:
+                        if exc.status != 404:
+                            raise
+                        data = {}
+                found = match_episode(data.get("episodes"), at, own["title"], own["aired"])
+                details = self.episode_details(found, (data.get("credits") or {}).get("cast")) if found else {}
+                try:
+                    written += self.details_write(movie, root, folder, name, "episodedetails", opened, details,
+                                                  self.nfo_label("episode", episode=str(video.relative_to(show))), now)
+                except TagError as exc:
+                    if exc.status != 409:  # the file changed meanwhile: looked at again next time
+                        raise
+        return written
+
+    def details_one(self, now=None):
+        """The worker's last job: complete the NFOs of one title that is due."""
+        now = time.time() if now is None else now
+        if not self.automatic or not self.details_on or not getattr(self.services, "tmdb_key", ""):
+            return False
+        with self.lock:
+            due = [m for m in self._all() if m.get("active", True) and m.get("has_nfo") and now - m.get("stable_since", 0) >= self.settle
+                   and m.get("details_retry", 0) <= now and (m.get("details_seen") != m["fingerprint"] or m.get("details_next", 0) <= now)]
+        if not due:
+            return False
+        movie = min(due, key=lambda m: (bool(m.get("details_checked")), -(m.get("added") or 0)))
+        written, problem, wait = 0, "", 0
+        try:
+            written = self.details_title(movie, now)
+        except TagError as exc:
+            # No match or not at TMDB: nothing to add until something changes. Anything else is tried again soon.
+            if exc.status not in {404, 422}:
+                problem, wait = str(exc), retry_delay(movie.get("details_attempts", 0) + 1, exc)
+        except OSError:
+            problem, wait = "Tag couldn't read or write in the folder.", retry_delay(movie.get("details_attempts", 0) + 1)
+        if self.stop_event.is_set():
+            return False
+        with self.lock:
+            with contextlib.suppress(TagError):
+                current = self.get(movie["id"])
+                if problem:
+                    current.update(details_retry=now + wait, details_attempts=current.get("details_attempts", 0) + 1)
+                else:
+                    current.update(details_seen=movie["fingerprint"], details_next=now + self.DETAILS_RECHECK + 60, details_checked=now, details_retry=0, details_attempts=0)
+                self._save(current)
+        if written:
+            LOG.info("Completed %d NFO(s) for one title", written)
+        elif problem:
+            LOG.info("Completing NFOs will be tried again later")
+        return True
 
     # ----- TV intros (1.8.0): one .edl per episode, from the intro databases or by listening -----
     def intro_get(self, path):
@@ -3221,6 +3631,9 @@ class App:
                         continue
                     if self.warm_thumbnail():
                         self.stop_event.wait(0.2)
+                        continue
+                    if self.details_one():
+                        self.stop_event.wait(0.5)
                         continue
                 except Exception:
                     LOG.exception("Unexpected worker error")

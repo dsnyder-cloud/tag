@@ -1324,7 +1324,7 @@
     catch (error) { if (finishView(route, token)) showDialogError(error.message, token); return; }
     if (!live(token)) return;
     const libraries = settings.libraries.map(entry => ({ path: entry.path, type: entry.type, available: entry.available }));
-    const initial = JSON.stringify([libraries.map(({ path, type }) => [path, type]), settings.scan_seconds, settings.auto_fill !== false, settings.intros !== false]);
+    const initial = JSON.stringify([libraries.map(({ path, type }) => [path, type]), settings.scan_seconds, settings.auto_fill !== false, settings.intros !== false, settings.details !== false]);
     const form = node('form', 'settings'); form.noValidate = true;
     const folders = node('section', 'settings-section');
     folders.append(node('h3', '', 'Folders to watch'));
@@ -1388,6 +1388,17 @@
     }));
     drawAuto();
     fill.append(autoGroup, node('p', 'nfo-note', 'Tag gets missing NFOs, clear logos, posters, backgrounds, banners, season posters and episode pictures. It never replaces a file that is already there. “Only when I ask” waits for Fill missing items.'));
+    const details = node('section', 'settings-section');
+    details.append(node('h3', '', 'Complete existing NFOs'));
+    let detailsOn = settings.details !== false;
+    const detailsGroup = node('div', 'filter-group fit'); detailsGroup.setAttribute('role', 'group'); detailsGroup.setAttribute('aria-label', 'Complete existing NFOs');
+    const drawDetails = () => detailsGroup.replaceChildren(...[[true, 'Add missing details'], [false, 'Off']].map(([value, text]) => {
+      const choice = node('button', `filter${detailsOn === value ? ' active' : ''}`, text); choice.type = 'button'; choice.setAttribute('aria-pressed', String(detailsOn === value));
+      choice.addEventListener('click', () => { detailsOn = value; drawDetails(); changed(); }); return choice;
+    }));
+    drawDetails();
+    const completed = settings.details_counts || {};
+    details.append(detailsGroup, node('p', 'nfo-note', `Adds the cast, ratings, directors, writers and other details an NFO lacks. Nothing already in the file is changed, and the old file is kept in Earlier versions. Works while missing items are filled in automatically, and needs a TMDB key.${completed.files ? ` ${completed.files.toLocaleString()} NFOs completed so far${completed.titles_waiting ? `; ${completed.titles_waiting.toLocaleString()} titles still to check` : ''}.` : ''}`));
     const intros = node('section', 'settings-section');
     intros.append(node('h3', '', 'TV intros and credits'));
     let introsOn = settings.intros !== false;
@@ -1451,12 +1462,12 @@
     const pending = node('span', 'dirty-note', 'Unsaved changes'); pending.hidden = true;
     const save = node('button', 'button primary', 'Save settings'); save.type = 'submit';
     actions.append(pending, save);
-    const isDirty = () => JSON.stringify([libraries.map(({ path, type }) => [path, type]), Number(select.value), autoFill, introsOn]) !== initial || Object.keys(draftKeys()).length > 0;
+    const isDirty = () => JSON.stringify([libraries.map(({ path, type }) => [path, type]), Number(select.value), autoFill, introsOn, detailsOn]) !== initial || Object.keys(draftKeys()).length > 0;
     const changed = () => { pending.hidden = !isDirty(); };
     form.addEventListener('submit', async event => {
       event.preventDefault();
       $('dialog-error').hidden = true;
-      const body = { libraries: libraries.map(({ path, type }) => ({ path, type })), scan_seconds: Number(select.value), auto_fill: autoFill, intros: introsOn, keys: draftKeys() };
+      const body = { libraries: libraries.map(({ path, type }) => ({ path, type })), scan_seconds: Number(select.value), auto_fill: autoFill, intros: introsOn, details: detailsOn, keys: draftKeys() };
       save.disabled = true; save.textContent = 'Saving…';
       try {
         await api('/api/settings', body);
@@ -1467,7 +1478,7 @@
       } catch (error) { showDialogError(error.message, token); }
       finally { if (live(token)) { save.disabled = false; save.textContent = 'Save settings'; } }
     });
-    form.append(folders, scan, fill, intros, keys, actions);
+    form.append(folders, scan, fill, details, intros, keys, actions);
     if (!finishView(route, token, form)) return;
     state.guard = { owner: token, what: 'Settings', dirty: () => live(token) && isDirty(), discard: () => {}, persist: () => {}, focus: () => save.focus() };
     if (route.browse) browse(); else $('dialog-title').focus({ preventScroll: true });
