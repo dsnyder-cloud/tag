@@ -136,6 +136,80 @@ class TestTag(unittest.TestCase):
         service.scan(now=100)
         service.scan(now=161)
         return service.library()["movies"][0]
+    def test_library_pages_search_filter_and_sort_on_the_server(self):
+        names = [f"Film {n} ({2000 + n})" for n in range(1, 251)] + ["Été (1999)", "rocky 2 (1979)", "Rocky 10 (2030)"]
+        for name in names:
+            self.movie(name, nfo=False)
+        self.series()
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        service.scan(now=161)  # settled, so nothing is being worked on
+        page = service.library("movie")
+        self.assertEqual((len(page["movies"]), page["total"], page["offset"], page["stats"]["all"]), (100, 253, 0, 253))
+        self.assertTrue(all(m["media_type"] == "movie" for m in page["movies"]))
+        titles = [m["folder"] for m in service.library("movie", limit="all")["movies"]]
+        self.assertEqual(titles[:3], ["Été (1999)", "Film 1 (2001)", "Film 2 (2002)"])  # accents ignored, numbers by value
+        self.assertLess(titles.index("rocky 2 (1979)"), titles.index("Rocky 10 (2030)"))
+        second = service.library("movie", offset=100, limit=100)["movies"]
+        self.assertEqual([m["folder"] for m in second], titles[100:200])
+        self.assertEqual(len(service.library("movie", offset=200, limit=100)["movies"]), 53)
+        found = service.library("movie", q="  ROCKY ")
+        self.assertEqual(([m["folder"] for m in found["movies"]], found["total"], found["stats"]["all"]), (["rocky 2 (1979)", "Rocky 10 (2030)"], 2, 253))
+        self.assertEqual(found["view"], {"q": "ROCKY", "filter": "all", "sort": "title"})
+        self.assertEqual(found["stats"]["results"]["titles"], 2)  # Fill for these results, counted over all of them
+        self.assertEqual(len(found["stats"]["results"]["ids"]), 2)
+        self.assertNotIn("results", page["stats"])
+        self.assertEqual(service.library("movie", q="1979")["total"], 1)  # the year and folder are searched too
+        self.assertEqual(page["stats"]["attention"], 253)  # no NFO, logo, poster or background yet
+        self.assertEqual(page["stats"]["fill"]["titles"], 253)
+        self.assertEqual(page["stats"]["fill"]["assets"]["nfo"], 253)
+        self.assertEqual(service.library("movie", filter="person")["total"], 0)
+        tv = service.library("tv")
+        self.assertEqual(([m["folder"] for m in tv["movies"]], tv["stats"]["all"]), (["Foundation (2021)"], 1))
+        with self.assertRaises(app.TagError):
+            service.library("music")
+        newest = service.library("movie", sort="added", limit="all")["movies"]
+        self.assertEqual(sorted(newest, key=lambda m: -m["added"]), newest)
+        movie_id = service.library("movie", limit="all")["movies"][-1]["id"]
+        self.assertEqual([m["id"] for m in service.library("movie", limit=1, include=[movie_id])["extra"]], [movie_id])
+        self.assertEqual(len(service.library()["movies"]), 254)  # with no media type: everything, as before
+    def test_library_list_is_worked_out_again_only_after_a_change(self):
+        self.movie()
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        self.assertIs(service._library_rows(), service._library_rows())
+        before = service._library_rows()
+        movie = service.get(before[0]["item"]["id"])
+        movie["status"] = "needs_match"
+        with service.lock:
+            service._save(movie)
+        after = service.library("movie")
+        self.assertEqual((after["stats"]["person"], after["movies"][0]["status"]), (1, "needs_match"))
+        self.assertIsNot(service._library_rows(), before)
+    def test_library_page_is_not_sent_again_when_unchanged(self):
+        self.movie()
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), app.handler_for(service))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        def get(path, headers=None):
+            client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+            client.request("GET", path, headers=headers or {})
+            response = client.getresponse()
+            result = (response.status, response.getheader("ETag"), response.getheader("Cache-Control"), response.read())
+            client.close()
+            return result
+        try:
+            status, etag, cache, body = get("/api/library?media=movie&limit=100")
+            self.assertEqual((status, cache, len(json.loads(body)["movies"])), (200, "no-store", 1))
+            self.assertEqual(get("/api/library?media=movie&limit=100", {"If-None-Match": etag})[:1], (304,))
+            self.assertEqual(get("/api/library?media=movie&limit=100", {"If-None-Match": '"other"'})[0], 200)
+            self.assertEqual(get("/api/library?media=books")[0], 400)
+            status, etag, cache, body = get("/api/library")
+            self.assertEqual((status, etag, cache), (200, None, "no-store"))  # the old whole-library answer is unchanged
+        finally:
+            server.shutdown()
+            server.server_close()
     def test_normalization_preserves_non_latin_titles(self):
         self.assertEqual(app.normalized("Amélie"),app.normalized("Amelie"))
         self.assertNotEqual(app.normalized("東京物語"),app.normalized("七人の侍"))

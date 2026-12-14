@@ -34,7 +34,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -865,6 +865,13 @@ def fill_state(movie):
     if status == "no_logo" or movie.get("fill_outcome") == "unavailable":
         return "unavailable"
     return "filled"
+
+
+def title_key(value):
+    """A–Z order like the page's: case and accents ignored, numbers by value ("Rocky 2" before "Rocky 10")."""
+    value = unicodedata.normalize("NFKD", str(value or "")).casefold()
+    value = " ".join("".join(c if c.isalnum() else " " for c in value if not unicodedata.combining(c)).split())
+    return [int(part) if index % 2 else part for index, part in enumerate(re.split(r"(\d+)", value))]
 
 
 def number(value, fallback=0):
@@ -1989,6 +1996,7 @@ class App:
         self.data_dir = Path(data_dir or os.environ.get("TAG_DATA_DIR", "/data")).absolute()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.data_dir / "tag.sqlite3", check_same_thread=False)
+        self.revision, self._rows_cache = 0, None
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS movies (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
         # 1.7.0: each Fill missing items request, so its outcome can be looked at again later.
@@ -2242,6 +2250,7 @@ class App:
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM movies")]
 
     def _save(self, movie):
+        self.revision += 1  # the library list is worked out again (_library_rows)
         self.db.execute("INSERT INTO movies(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", (movie["id"], json.dumps(movie)))
         self.db.commit()
 
@@ -2389,33 +2398,94 @@ class App:
                     current.update(arrival_fingerprint=movie["fingerprint"], arrival_attempts=0, arrival_retry_at=0)
                     self._save(current)
 
-    def library(self):
+    LIBRARY_FIELDS = ("id", "media_type", "title", "year", "folder", "has_logo", "logo_version", "status", "message", "match_source", "movie_id",
+                      "has_fanart", "fanart_version", "has_poster", "poster_version", "has_banner", "banner_version", "added",
+                      "missing_season_posters", "missing_thumbs", "has_nfo", "missing_episode_nfos",
+                      "filling", "fill_message", "fill_checked", "fill_requested", "fill_outcome")
+    LIBRARY_PAGE = 100  # 1.13.0: the list shows this many titles at first, then this many more at a time
+
+    def _library_rows(self):
+        """Every listed title with what the list needs worked out once: its row, whether it needs attention or a person,
+        and its sort and search keys. Rebuilt only when a title changes (self.revision), so the page the browser asks
+        for every few seconds costs no database read and no JSON decoding of the whole library."""
         with self.lock:
-            movies = [m for m in self._all() if m.get("active", True)]
-        movies.sort(key=lambda m: (normalized(m["title"]), m.get("year") or 0))
-        fields = ("id", "media_type", "title", "year", "folder", "has_logo", "logo_version", "status", "message", "match_source", "movie_id",
-                  "has_fanart", "fanart_version", "has_poster", "poster_version", "has_banner", "banner_version", "added",
-                  "missing_season_posters", "missing_thumbs", "has_nfo", "missing_episode_nfos",
-                  "filling", "fill_message", "fill_checked", "fill_requested", "fill_outcome")
-        public = [{key: m.get(key) for key in fields} for m in movies]
-        for item, movie in zip(public, movies):
+            cached = self._rows_cache
+            if cached and cached[0] == self.revision:
+                return cached[1]
+            revision, movies = self.revision, [m for m in self._all() if m.get("active", True)]
+        rows = []
+        for movie in movies:
+            item = {key: movie.get(key) for key in self.LIBRARY_FIELDS}
             item["has_fanart"] = bool(item.get("has_fanart"))
-            item["fanart_size"] = self.fanart_size(item) if item["has_fanart"] else None
-            item["missing"] = missing_items(movie)
-            item["working"] = fill_state(movie) == "working" and bool(item["missing"])
-        present = sum(bool(m["has_logo"]) for m in movies)
+            item["missing"] = missing = missing_items(movie)
+            item["working"] = working = fill_state(movie) == "working" and bool(missing)
+            person = movie.get("status") in {"needs_match", "error"} or (bool(missing) and movie.get("fill_outcome") in {"needs_match", "failed"})
+            rows.append({"item": item, "movie": movie, "media": movie.get("media_type", "movie"), "person": person,
+                         "attention": bool(missing) or person, "fillable": bool(missing) and not working,
+                         "text": f"{movie.get('title') or ''} {movie.get('year') or ''} {movie.get('folder') or ''}".lower(),
+                         "key": (title_key(movie.get("title")), movie.get("year") or 0, movie.get("folder") or ""),
+                         "added": number(movie.get("added"))})
+        rows.sort(key=lambda row: row["key"])
+        with self.lock:
+            if self.revision == revision:
+                self._rows_cache = (revision, rows)
+        return rows
+
+    def _row_out(self, row):
+        item = dict(row["item"])
+        item["fanart_size"] = self.fanart_size(row["movie"]) if item["has_fanart"] else None
+        return item
+
+    def library(self, media=None, q="", filter="all", sort="title", offset=0, limit=None, include=None):
+        """The library list. With no media type: every title (as before 1.13.0). With one: only the titles of that page
+        (search, filter and sort done here), counted, so a big library is never sent or drawn whole."""
+        rows = self._library_rows()
+        present = sum(bool(row["item"]["has_logo"]) for row in rows)
+        result = {"counts": {"total": len(rows), "present": present, "missing": len(rows)-present}}
+        if media is None:
+            result["movies"] = [self._row_out(row) for row in rows]
+        else:
+            if media not in {"movie", "tv"}:
+                raise TagError("Unknown media type.")
+            group = [row for row in rows if row["media"] == media]
+            query = str(q or "").strip().lower()
+            filter = filter if filter in {"attention", "person"} else "all"
+            visible = [row for row in group if (filter == "all" or row[filter]) and (not query or query in row["text"])]
+            if sort == "added":
+                visible.sort(key=lambda row: -row["added"])  # stable: titles with the same date stay A–Z
+            offset = max(0, number(offset))
+            limit = None if limit == "all" else max(1, number(limit, self.LIBRARY_PAGE))
+            page = visible[offset:offset + limit] if limit is not None else visible[offset:]
+            def fill(selection):
+                assets = {}
+                for row in selection:
+                    for entry in row["item"]["missing"]:
+                        assets[entry["kind"]] = assets.get(entry["kind"], 0) + entry["count"]
+                return {"titles": len(selection), "assets": assets}
+            attention = [row for row in group if row["attention"]]
+            stats = {"all": len(group), "attention": len(attention), "person": sum(row["person"] for row in group),
+                     "working": sum(row["item"]["working"] for row in group),
+                     "missing_items": sum(entry["count"] for row in attention for entry in row["item"]["missing"]),
+                     "fill": fill([row for row in group if row["fillable"]])}
+            if len(visible) != len(group):
+                shown = [row for row in visible if row["fillable"]]
+                stats["results"] = {**fill(shown), "ids": [row["item"]["id"] for row in shown]}
+            wanted = {str(i) for i in (include or []) if i}
+            result.update(movies=[self._row_out(row) for row in page], media=media, offset=offset, total=len(visible), stats=stats,
+                          view={"q": str(q or "").strip(), "filter": filter, "sort": "added" if sort == "added" else "title"},
+                          extra=[self._row_out(row) for row in rows if row["item"]["id"] in wanted])
         libraries = self.libraries()
         health = self.library_health(libraries)
         configured = isinstance(self.settings.get("libraries"), list) and bool(self.settings.get("libraries"))
-        return {"movies": public, "counts": {"total": len(movies), "present": present, "missing": len(movies)-present},
-                "monitor": {"enabled": not self.stop_event.is_set(), "last_scan": self.last_scan, "interval_seconds": self.interval,
+        result.update({"monitor": {"enabled": not self.stop_event.is_set(), "last_scan": self.last_scan, "interval_seconds": self.interval,
                             "root": " · ".join(str(path) for path, _, _ in libraries), "roots": {"movie": str(self.root), "tv": str(self.tv_root) if self.tv_root else None},
                             "libraries": [{"path": str(path), "type": media_type, "available": path.is_dir() and not path.is_symlink(),
                                            "scanned": str(path) in self.library_errors, "error": self.library_errors.get(str(path)) or ""}
                                           for path, media_type, _ in libraries],
                             "error": self.scan_error, "health": health, "configured": configured},
                 "automatic": self.automatic, "activity": self.activity(),
-                "busy": any(m["status"] in {"queued", "fetching"} for m in movies), "version": VERSION}
+                "busy": any(row["item"]["status"] in {"queued", "fetching"} for row in rows), "version": VERSION})
+        return result
 
     def activity(self, limit=5):
         """The latest Fill missing items requests and where each of their titles stands now."""
@@ -3951,13 +4021,22 @@ def handler_for(app, static_dir=None):
                     parsed = urllib.parse.urlsplit(origin)
                     if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != self.headers.get("Host", "").lower():
                         raise TagError("Cross-origin requests are not allowed.", 403)
-        def respond(self, status_code, body, content_type="application/json; charset=utf-8", cache=False):
+        def respond(self, status_code, body, content_type="application/json; charset=utf-8", cache=False, revalidate=False):
             if not isinstance(body, bytes):
                 body = json.dumps(body).encode()
+            etag = None
+            if revalidate and status_code == 200:
+                # 1.13.0: the library page the browser asks for every few seconds is sent again only when it changed.
+                etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+                if etag in [tag.strip() for tag in self.headers.get("If-None-Match", "").split(",")]:
+                    status_code, body = 304, b""
             self.response_status = status_code
             self.send_response(status_code)
-            self.send_header("Content-Type", content_type)
+            if status_code != 304:
+                self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            if etag:
+                self.send_header("ETag", etag)
             # Fanart URLs carry the file version, so the browser may keep them.
             self.send_header("Cache-Control", "private, max-age=86400" if cache else "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -4049,7 +4128,11 @@ def handler_for(app, static_dir=None):
             if path == "/healthz":
                 return self.respond(200, {"ok": True, "version": VERSION})
             if path == "/api/library":
-                return self.respond(200, app.library())
+                if "media" not in q:
+                    return self.respond(200, app.library())
+                include = [i for i in q.get("include", "").split(",") if re.fullmatch(r"[a-f0-9]{24}", i)][:20]
+                return self.respond(200, app.library(q["media"], q.get("q", ""), q.get("filter", "all"), q.get("sort", "title"),
+                                                     q.get("offset", 0), q.get("limit"), include), revalidate=True)
             if path == "/api/settings":
                 return self.respond(200, app.public_settings())
             if path == "/api/folders":
@@ -4103,7 +4186,7 @@ def handler_for(app, static_dir=None):
                             raise TagError("Logo is too large to preview.", 413)
                     finally:
                         os.close(directory_fd)
-                    return self.respond(200, data, "image/png")
+                    return self.respond(200, data, "image/png", cache="v" in q)  # the list's URL carries the logo's version
             relative = "index.html" if path == "/" else path.removeprefix("/static/") if path.startswith("/static/") else path.lstrip("/")
             if not re.fullmatch(r"[a-zA-Z0-9_./-]+", relative) or ".." in relative.split("/") or Path(relative).suffix not in {".html", ".js", ".css", ".svg", ".png", ".ico", ".webmanifest"}:
                 raise TagError("Route not found.", 404)

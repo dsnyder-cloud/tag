@@ -9,8 +9,11 @@
   const state = {
     library: null, media: 'movie', sort: localStorage.getItem('tag-sort') === 'added' ? 'added' : 'title',
     views: { movie: { q: '', filter: 'all', ...(savedViews.movie || {}) }, tv: { q: '', filter: 'all', ...(savedViews.tv || {}) } },
-    rows: new Map(), pending: new Set(), saving: new Map(), dialog: 0, route: { media: 'movie' }, guard: null, offline: false, pendingFocus: null
+    rows: new Map(), pending: new Set(), saving: new Map(), dialog: 0, route: { media: 'movie' }, guard: null, offline: false, pendingFocus: null,
+    // 1.13.0: the server sends one page of the list (search, filter and sort done there); more come as you scroll.
+    known: new Map(), shown: { movie: 0, tv: 0 }
   };
+  const PAGE = 100;
   let toastTimer, closingByCode = false, resolveReady;
   const ready = new Promise(resolve => { resolveReady = resolve; });
   const icons = {
@@ -48,14 +51,17 @@
     $('toast').hidden = false;
     toastTimer = setTimeout(() => { $('toast').hidden = true; }, error ? 8000 : 5000);
   }
-  async function api(path, data) {
-    const options = { headers: { Accept: 'application/json' }, cache: 'no-store' };
+  // conditional = { etag }: the server answers 304 (and this returns null) when what it would send hasn't changed since;
+  // otherwise conditional.etag becomes the new answer's.
+  async function api(path, data, conditional) {
+    const options = { headers: { Accept: 'application/json', ...(conditional?.etag ? { 'If-None-Match': conditional.etag } : {}) }, cache: 'no-store' };
     if (data !== undefined) Object.assign(options, { method: 'POST', headers: { ...options.headers, 'Content-Type': 'application/json', 'X-Tag-Request': '1' }, body: JSON.stringify(data) });
     const controller = new AbortController();
     options.signal = controller.signal;
     const timeout = setTimeout(() => controller.abort(), 65000);
     try {
       const response = await fetch(path, options);
+      if (conditional) { if (response.status === 304) return null; conditional.etag = response.headers.get('ETag'); }
       const result = await response.json().catch(() => ({}));
       if (!response.ok) { const error = new Error(result.error || `The request could not be completed (${response.status}).`); error.status = response.status; error.data = result; throw error; }
       return result;
@@ -154,8 +160,6 @@
     (async () => { await refreshing; await refresh(); if (picker.open && state.route === route && !route.panel) navigate(route, { replace: true, force: true }); })();
   }
   const needsPerson = item => ['needs_match', 'error'].includes(item.status) || (missingOf(item).length > 0 && ['needs_match', 'failed'].includes(item.fill_outcome));
-  const needsAttention = item => missingOf(item).length > 0 || needsPerson(item);
-  const missingCount = items => items.reduce((sum, item) => sum + missingOf(item).reduce((n, m) => n + m.count, 0), 0);
   function missingRoute(item, kind) {
     if (kind === 'logo') return item.status === 'needs_match' ? { item: item.id, panel: 'match' } : { item: item.id, panel: 'logo' };
     if (['poster', 'fanart', 'banner'].includes(kind)) return { item: item.id, panel: 'art', kind };
@@ -252,6 +256,7 @@
     sessionStorage.setItem('tag-views', JSON.stringify(state.views));
     syncControls();
     render();
+    viewChanged();
     if (inDialog(route)) openRoute(route, from);
     else {
       if (picker.open) { closingByCode = true; picker.close(); closingByCode = false; }
@@ -305,14 +310,19 @@
     Object.assign(state.views[state.media], changes);
     navigate(libraryRoute(), { replace, force: true });
   }
-  function itemsOf(media = state.media) { return (state.library?.movies || []).filter(item => (item.media_type || 'movie') === media); }
-  function visibleItems() {
-    const view = state.views[state.media];
-    const query = view.q.toLocaleLowerCase();
-    const visible = itemsOf().filter(item => (view.filter === 'all' || (view.filter === 'attention' ? needsAttention(item) : needsPerson(item)))
-      && (!query || `${item.title} ${item.year || ''} ${item.folder || ''}`.toLocaleLowerCase().includes(query)));
-    const byTitle = (a, b) => (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base', numeric: true });
-    return visible.sort(state.sort === 'added' ? (a, b) => (Number(b.added) || 0) - (Number(a.added) || 0) || byTitle(a, b) : byTitle);
+  // What the list should show now, as the server is asked for it.
+  function viewQuery(media = state.media) {
+    const view = state.views[media];
+    return { media, q: view.q, filter: view.filter, sort: state.sort };
+  }
+  const viewKey = query => JSON.stringify([query.media, query.q, query.filter, query.sort]);
+  // The page in hand is for the list on screen (and not for another search, filter, sort or library).
+  const pageCurrent = () => !!state.library?.asked && state.library.asked === viewKey(viewQuery());
+  const pageMedia = () => state.library?.media === state.media;
+  // The titles in hand for this library, already searched, filtered and sorted by the server.
+  function visibleItems() { return pageMedia() ? (state.library.movies || []) : []; }
+  function statsOf() {
+    return pageMedia() && state.library.stats ? state.library.stats : { all: 0, attention: 0, person: 0, working: 0, missing_items: 0, fill: { titles: 0, assets: {} } };
   }
   function thumbButton(item, kind, has, version, route) {
     const info = kinds[kind];
@@ -389,39 +399,40 @@
     $('upgrade-label').textContent = isTV ? 'Upgrade show backgrounds' : 'Upgrade movie backgrounds';
     if (!library) return;
     const view = state.views[state.media];
-    const items = itemsOf();
+    const stats = statsOf();
     const visible = visibleItems();
-    const attention = items.filter(needsAttention);
-    const person = items.filter(needsPerson);
-    const working = items.filter(item => isWorking(item) && missingOf(item).length);
+    const total = pageMedia() ? (library.total ?? visible.length) : 0;
+    const waiting = !pageCurrent() && !state.offline;  // a new search, filter, sort or library is on its way
+    $('movie-list').closest('.table-wrap').classList.toggle('is-loading', waiting);
+    if (waiting && !pageMedia()) { $('summary').textContent = 'Opening your library…'; $('movie-list').replaceChildren(); $('empty').hidden = true; $('bulk-bar').hidden = true; $('load-more').hidden = true; $('visible-count').textContent = 'Loading…'; return; }
     // Summary: titles and items are counted separately and named.
     const summary = $('summary');
     summary.replaceChildren();
     const libraries = state.library ? librariesOf(state.media) : [];
     const down = libraries.filter(entry => !entry.available || entry.error).map(entry => folderName(entry.path));
     const downText = down.length ? `${down.join(' and ')} ${down.length === 1 ? 'isn’t' : 'aren’t'} available` : '';
-    if (!items.length) summary.textContent = state.offline ? 'Tag can’t be reached right now.' : down.length ? `${downText}, so no ${many} are listed.` : state.library && !libraries.length ? `No folder is set for ${state.media === 'tv' ? 'TV Shows' : 'Movies'}.` : `No ${many} yet.`;
-    else if (!attention.length) { const all = items.length === 1 ? `The 1 ${one}${down.length ? ' listed' : ''} is complete` : `All ${titleCount(items.length)}${down.length ? ' listed' : ''} are complete`; summary.textContent = down.length ? `${all} · ${downText}.` : `${all}.`; }
+    if (!stats.all) summary.textContent = state.offline ? 'Tag can’t be reached right now.' : down.length ? `${downText}, so no ${many} are listed.` : state.library && !libraries.length ? `No folder is set for ${state.media === 'tv' ? 'TV Shows' : 'Movies'}.` : `No ${many} yet.`;
+    else if (!stats.attention) { const all = stats.all === 1 ? `The 1 ${one}${down.length ? ' listed' : ''} is complete` : `All ${titleCount(stats.all)}${down.length ? ' listed' : ''} are complete`; summary.textContent = down.length ? `${all} · ${downText}.` : `${all}.`; }
     else {
-      const link = button(`${titleCount(attention.length)} ${attention.length === 1 ? 'needs' : 'need'} attention`, 'link-button', () => setView({ filter: 'attention' }, false));
-      summary.append(link, document.createTextNode(` · ${plural(missingCount(attention), 'missing item')} · ${titleCount(items.length)} in all${down.length ? ` · ${downText}` : ''}`));
+      const link = button(`${titleCount(stats.attention)} ${stats.attention === 1 ? 'needs' : 'need'} attention`, 'link-button', () => setView({ filter: 'attention' }, false));
+      summary.append(link, document.createTextNode(` · ${plural(stats.missing_items, 'missing item')} · ${titleCount(stats.all)} in all${down.length ? ` · ${downText}` : ''}`));
     }
     const automation = $('automation');
     automation.replaceChildren();
     const parts = [];
-    if (library.automatic) parts.push(working.length ? `Automatic filling is on. Tag is working on ${titleCount(working.length)} now.` : 'Automatic filling is on. Tag gets missing items as titles arrive.');
-    else parts.push(working.length ? `Automatic filling is off. Tag is getting what you asked for (${titleCount(working.length)}).` : 'Automatic filling is off. Use Fill missing items when you want them.');
+    if (library.automatic) parts.push(stats.working ? `Automatic filling is on. Tag is working on ${titleCount(stats.working)} now.` : 'Automatic filling is on. Tag gets missing items as titles arrive.');
+    else parts.push(stats.working ? `Automatic filling is off. Tag is getting what you asked for (${titleCount(stats.working)}).` : 'Automatic filling is off. Use Fill missing items when you want them.');
     automation.append(document.createTextNode(parts.join(' ')));
-    if (person.length) {
+    if (stats.person) {
       automation.append(document.createTextNode(' '));
-      automation.append(button(`${titleCount(person.length)} ${person.length === 1 ? 'needs' : 'need'} you`, 'link-button warn', () => setView({ filter: 'person' }, false)));
+      automation.append(button(`${titleCount(stats.person)} ${stats.person === 1 ? 'needs' : 'need'} you`, 'link-button warn', () => setView({ filter: 'person' }, false)));
       automation.append(document.createTextNode(' (a match to choose or a problem to fix).'));
     }
     $('filter-all-label').textContent = isTV ? 'All shows' : 'All movies';
-    $('filter-all-count').textContent = items.length;
-    $('filter-attention-count').textContent = attention.length;
-    $('filter-person-count').textContent = person.length;
-    document.querySelector('[data-filter="person"]').hidden = !person.length && view.filter !== 'person';
+    $('filter-all-count').textContent = stats.all;
+    $('filter-attention-count').textContent = stats.attention;
+    $('filter-person-count').textContent = stats.person;
+    document.querySelector('[data-filter="person"]').hidden = !stats.person && view.filter !== 'person';
     // Rows
     const list = $('movie-list');
     const active = document.activeElement;
@@ -439,14 +450,17 @@
       if (list.children[index] !== record.node) list.insertBefore(record.node, list.children[index] || null);
     });
     for (const child of [...list.children]) if (!retained.has(child.dataset.id)) child.remove();
-    const currentIds = new Set(items.map(item => String(item.id)));
-    for (const id of state.rows.keys()) if (!currentIds.has(id)) state.rows.delete(id);
+    for (const id of state.rows.keys()) if (!retained.has(id)) state.rows.delete(id);
     if (focusKey && document.activeElement !== active) list.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
-    renderBulk(items, visible);
-    renderEmpty(items, visible);
-    $('visible-count').textContent = visible.length !== items.length ? `Showing ${visible.length} of ${titleCount(items.length)}` : titleCount(items.length);
-    $('upgrade-fanart').disabled = items.length === 0;
-    $('upgrade-label').textContent = `Upgrade backgrounds for all ${titleCount(items.length)}`;
+    renderBulk(stats, total);
+    renderEmpty(stats, total);
+    const listed = total !== stats.all ? `${total} of ${titleCount(stats.all)}` : titleCount(stats.all);
+    $('visible-count').textContent = visible.length < total ? `Showing ${visible.length} of ${listed}` : total !== stats.all ? `Showing ${listed}` : listed;
+    const more = $('load-more');
+    more.hidden = waiting || visible.length >= total;
+    if (!more.hidden) $('load-more-button').textContent = `Show ${Math.min(PAGE, total - visible.length)} more`;
+    $('upgrade-fanart').disabled = stats.all === 0;
+    $('upgrade-label').textContent = `Upgrade backgrounds for all ${titleCount(stats.all)}`;
     const monitor = library.monitor || {};
     const health = monitor.health || {};
     if (!state.offline) for (const type of ['movie', 'tv']) setLight(type, (health[type] || {}).state || 'checking', (health[type] || {}).message || 'Checking…');
@@ -456,17 +470,16 @@
     renderActivity();
     if (state.pendingFocus) { const from = state.pendingFocus; state.pendingFocus = null; restoreLibraryFocus(from); }
   }
-  function fillable(item) { return missingOf(item).length > 0 && !isWorking(item); }
-  function renderBulk(items, visible) {
-    const all = items.filter(fillable);
-    const shown = visible.filter(fillable);
-    const narrowed = visible.length !== items.length;
+  // Counted by the server over every title of the search or filter, not only the ones loaded so far.
+  function renderBulk(stats, total) {
+    const all = { length: stats.fill.titles };  // titles Tag can fill, in the library and in these results
+    const shown = { length: (stats.results || stats.fill).titles };
+    const narrowed = total !== stats.all;
     const bar = $('bulk-bar');
     bar.hidden = !all.length;
     if (!all.length) return;
     const scoped = $('fill-scoped'), whole = $('fill-all');
-    const counts = {};
-    for (const item of narrowed ? shown : all) for (const m of missingOf(item)) counts[m.kind] = (counts[m.kind] || 0) + m.count;
+    const counts = (narrowed && stats.results ? stats.results : stats.fill).assets;
     const what = Object.entries(counts).map(([kind, count]) => assetText(kind, count)).join(', ');
     if (narrowed && shown.length) {
       $('bulk-text').textContent = `Missing in ${shown.length === 1 ? 'this result' : `these ${shown.length} results`}: ${what}.`;
@@ -491,18 +504,18 @@
   }
   function librariesOf(media) { return (state.library?.monitor?.libraries || []).filter(entry => entry.type === media); }
   const folderName = path => String(path).split('/').filter(Boolean).pop() || path;
-  function renderEmpty(items, visible) {
+  function renderEmpty(stats, total) {
     const isTV = state.media === 'tv';
     const [one, many] = nouns(state.media);
     const view = state.views[state.media];
     const empty = $('empty'), actions = $('empty-actions');
-    empty.hidden = visible.length > 0;
+    empty.hidden = total > 0;
     actions.replaceChildren();
-    if (visible.length) return;
+    if (total) return;
     const set = (title, text, ...buttons) => { $('empty-title').textContent = title; $('empty-description').textContent = text; actions.append(...buttons); };
     const settings = (label = 'Open Settings', browse = false) => button(label, 'button small secondary', () => go({ panel: 'settings', ...(browse ? { browse: state.media } : {}) }));
     const retry = () => button('Retry scan', 'button small primary', rescan);
-    if (items.length) {
+    if (stats.all) {
       if (view.q) set(`No ${many} match “${view.q}”`, view.filter !== 'all' ? `Only ${view.filter === 'attention' ? 'titles that need attention' : 'titles that need you'} are listed. Try another title, or clear the search.` : 'Check the spelling, or clear the search to see everything.',
         button('Clear search', 'button small primary', () => setView({ q: '' })), ...(view.filter !== 'all' ? [button(`Show all ${many}`, 'button small secondary', () => setView({ q: '', filter: 'all' }))] : []));
       else if (view.filter === 'attention') set(`Every ${one} is complete`, isTV ? 'Every show has its NFOs, clear logo, poster, background, banner, season posters and episode pictures.' : 'Every movie has its NFO, clear logo, poster and background.', button(`Show all ${many}`, 'button small primary', () => setView({ filter: 'all' })));
@@ -535,7 +548,7 @@
       $('error-actions').replaceChildren(button('Try again', 'button small secondary', refresh));
       banner.hidden = false; return;
     }
-    if (!problems.length || !itemsOf().length) { banner.hidden = true; return; }
+    if (!problems.length || !statsOf().all) { banner.hidden = true; return; }
     $('error-text').textContent = problems.map(entry => `${entry.type === 'tv' ? 'TV Shows' : 'Movies'}: ${entry.error}`).join(' ');
     $('error-actions').replaceChildren(button('Retry scan', 'button small secondary', rescan), button('Open Settings', 'button small quiet', () => go({ panel: 'settings' })));
     banner.hidden = false;
@@ -585,12 +598,25 @@
     tab.title = message;
     tab.setAttribute('aria-label', `${type === 'tv' ? 'TV Shows' : 'Movies'}, ${word}. ${message}`);
   }
-  let refreshing = null;
+  let refreshing = null, again = false;
+  function libraryUrl(query, extra = {}) { return `/api/library?${placeQuery({ ...query, ...extra })}`; }
+  function remember(items) { for (const item of items || []) state.known.set(item.id, item); }
+  // Asks for the first titles of the list on screen: one page, or as many as you have scrolled to. The open title
+  // comes too, so its page is up to date even if it isn't loaded in the list.
   function refresh() {
-    if (refreshing) return refreshing;
+    if (refreshing) { again = true; return refreshing; }
     refreshing = (async () => {
       try {
-        state.library = await api('/api/library');
+        const query = viewQuery();
+        if (!state.shown[query.media]) state.shown[query.media] = PAGE;
+        const url = libraryUrl(query, { limit: state.shown[query.media], include: state.route.item });
+        // Every 5 seconds: the same page again is only a 304 from the server, and nothing is drawn again.
+        const conditional = { etag: state.library?.url === url ? state.library.etag : null };
+        const result = await api(url, undefined, conditional);
+        if (result) {
+          remember(result.movies); remember(result.extra);
+          state.library = { ...result, asked: viewKey(query), url, etag: conditional.etag };
+        }
         state.offline = false;
         render();
       } catch (error) {
@@ -598,9 +624,24 @@
         for (const type of ['movie', 'tv']) setLight(type, 'error', 'Tag can’t be reached right now.');
         if (!state.library) state.library = { movies: [], monitor: {}, activity: [] };
         render();
-      } finally { refreshing = null; resolveReady(); }
+      } finally {
+        refreshing = null; resolveReady();
+        // The search, filter or sort changed while this was on its way: ask for the list as it is now.
+        if (again || (!state.offline && !pageCurrent())) { again = false; if (!state.offline) refresh(); }
+        else if (!$('load-more').hidden && $('load-more').getBoundingClientRect().top < innerHeight + 800) showMore();  // still near the end
+      }
     })();
     return refreshing;
+  }
+  // A new search, filter, sort or library starts again at the first page.
+  function viewChanged() {
+    const query = viewQuery();
+    if (state.library && !pageCurrent()) { state.shown[query.media] = PAGE; refresh(); }
+  }
+  function showMore() {
+    if (refreshing || !pageCurrent() || visibleItems().length >= (state.library.total || 0)) return;
+    state.shown[state.media] = visibleItems().length + PAGE;
+    refresh();
   }
   async function rescan() {
     const scan = $('scan'); scan.disabled = true; scan.classList.add('spinning');
@@ -664,13 +705,18 @@
     $('dialog-content').replaceChildren(backLink(route), ...children);
     return true;
   }
-  const findItem = id => (state.library?.movies || []).find(item => item.id === id);
+  const findItem = id => state.known.get(id);
   async function openRoute(route, from) {
     await ready;
     const focusKey = from && inDialog(from) && routeUrl(parentRoute(from)) === routeUrl(route) ? keyOf(from) : null;
     if (route.panel === 'settings') return openSettings(route);
     if (route.panel === 'upgrade') return startUpgrade(route);
-    const item = findItem(route.item);
+    let item = findItem(route.item);
+    if (!item && route.item) {  // an address for a title that isn't in the list loaded so far
+      try { remember((await api(libraryUrl({ media: route.media }, { limit: 1, include: route.item }))).extra); } catch {}
+      if (state.route !== route) return;
+      item = findItem(route.item);
+    }
     if (!item) {
       const token = beginView(route, 'NOT FOUND', 'This title isn’t in the library', 'It may have been moved, renamed or removed. Rescanning the folders updates the list.');
       finishView(route, token, button('Back to the library', 'button small primary', closeToLibrary));
@@ -1489,7 +1535,13 @@
   async function startUpgrade(route, only, previous) {
     const token = beginView(route, state.media === 'tv' ? 'UPGRADE SHOW BACKGROUNDS' : 'UPGRADE MOVIE BACKGROUNDS', 'Finding the next upgrade…',
       'Smallest backgrounds first. A title is skipped only when every source answered and nothing larger exists. Enter uses the selected image, → skips.');
-    const titles = (only || itemsOf()).slice().sort((a, b) => pixels(a.fanart_size) - pixels(b.fanart_size) || (a.title || '').localeCompare(b.title || ''));
+    let every = only;
+    if (!every) {
+      try { every = (await api(libraryUrl({ media: state.media }, { limit: 'all' }))).movies; }
+      catch (error) { showDialogError(error.message, token); return; }
+      if (!live(token)) return;
+    }
+    const titles = every.slice().sort((a, b) => pixels(a.fanart_size) - pixels(b.fanart_size) || (a.title || '').localeCompare(b.title || ''));
     const run = { index: -1, upgraded: 0, skipped: 0, best: 0, none: 0, incomplete: [], failed: [], cache: new Map(), ...(previous || {}) };
     run.index = -1; run.incomplete = []; run.failed = []; run.cache = new Map();
     const refreshOptions = !!only;
@@ -1596,16 +1648,18 @@
     state.views[state.media].q = event.target.value.trim();
     clearTimeout(searchTimer);
     $('clear-search').hidden = !event.target.value;
-    render();
     searchTimer = setTimeout(() => navigate(libraryRoute(), { replace: true, force: true }), 300);
   });
   $('search').addEventListener('keydown', event => { if (event.key === 'Escape' && event.target.value) { event.preventDefault(); setView({ q: '' }); } });
   $('clear-search').addEventListener('click', () => { setView({ q: '' }); $('search').focus(); });
-  document.querySelectorAll('[data-sort]').forEach(sort => sort.addEventListener('click', () => { state.sort = sort.dataset.sort; localStorage.setItem('tag-sort', state.sort); syncControls(); render(); }));
+  document.querySelectorAll('[data-sort]').forEach(sort => sort.addEventListener('click', () => { state.sort = sort.dataset.sort; localStorage.setItem('tag-sort', state.sort); syncControls(); render(); viewChanged(); }));
   document.querySelectorAll('[data-filter]').forEach(filter => filter.addEventListener('click', () => setView({ filter: filter.dataset.filter })));
   $('open-settings').addEventListener('click', () => go({ panel: 'settings' }));
   $('scan').addEventListener('click', rescan);
-  $('fill-scoped').addEventListener('click', () => fillMissing(visibleItems().filter(fillable).map(item => item.id), 'results'));
+  $('fill-scoped').addEventListener('click', () => fillMissing(statsOf().results?.ids || [], 'results'));
+  $('load-more-button').addEventListener('click', showMore);
+  // The next page loads by itself when the end of the list comes near.
+  if ('IntersectionObserver' in window) new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) showMore(); }, { rootMargin: '800px 0px' }).observe($('load-more'));
   $('fill-all').addEventListener('click', () => fillMissing(null, 'all'));
   $('upgrade-fanart').addEventListener('click', () => go({ panel: 'upgrade' }));
   $('dialog-close').addEventListener('click', closeToLibrary);

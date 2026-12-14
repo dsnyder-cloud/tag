@@ -19,6 +19,7 @@ Artwork comes from [fanart.tv](https://fanart.tv), [TMDB](https://www.themoviedb
 - **Edits NFOs safely.** The NFO editor changes only the fields you edit and keeps everything else in the file. "Fill from TMDB/TheTVDB" proposes values; "Edit XML" edits the file directly.
 - **Keeps backups.** Whenever Tag replaces a file because you asked it to, the old one is kept in its data folder. Each title's Earlier versions lists them, and you can put one back.
 - **Easy to pick up again.** The front page says how many titles need attention and what is missing; searches, filters and open titles are in the address, so Back, Forward and reloading keep your place.
+- **Stays quick with a big library.** The lists load 100 titles at a time and fetch more as you scroll. Search, filters and sorting still cover the whole library.
 - **Shows what's missing.** Each row lists what's missing, and the Needs attention filter shows only incomplete titles. The Movies and TV Shows buttons have a green or red light for the health of their folders.
 
 ## Before you start
