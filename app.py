@@ -34,7 +34,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.13.0"
+VERSION = "1.13.2"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -723,8 +723,9 @@ def managed_entry(movie, items):
     return paths[0] if len(paths) == 1 else None
 
 
-def scan_movies(root, prefix="movie/"):
-    """prefix makes the stable title ID: "movie/" for the original library (IDs kept since 1.0), else the library path."""
+def scan_movies(root, prefix="movie/", only=None):
+    """prefix makes the stable title ID: "movie/" for the original library (IDs kept since 1.0), else the library path.
+    only (1.13.2): the folder of one title, relative to root; just that folder is looked at."""
     root = Path(root).absolute()
     safe_directory(root, root)
     movies, errors = [], []
@@ -766,15 +767,19 @@ def scan_movies(root, prefix="movie/"):
                     visit(entry, depth + 1)
         except (OSError, TagError) as exc:
             errors.append("Unable to read folder: " + str(folder.relative_to(root)))
-    visit(root)
+    if only is None:
+        visit(root)
+    else:
+        visit(safe_directory(root, root / only), len(Path(only).parts))
     return movies, errors
 
 
-def scan_tv(root, prefix="tv/"):
+def scan_tv(root, prefix="tv/", only=None):
+    """only (1.13.2): the folder name of one show; just that show is looked at."""
     root = Path(root).absolute()
     safe_directory(root, root)
     shows, errors = [], []
-    for folder in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
+    for folder in ([root / only] if only is not None else sorted(root.iterdir(), key=lambda p: p.name.casefold())):
         if folder.name.startswith((".", "@")) or folder.is_symlink() or not folder.is_dir():
             continue
         if re.fullmatch(r"(?i)(?:season[ ._-]*\d+|s\d{1,2}|specials)", folder.name):
@@ -2250,9 +2255,18 @@ class App:
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM movies")]
 
     def _save(self, movie):
-        self.revision += 1  # the library list is worked out again (_library_rows)
-        self.db.execute("INSERT INTO movies(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", (movie["id"], json.dumps(movie)))
-        self.db.commit()
+        """Store a title. 1.13.2: a title that is exactly as stored is not written again (no disk commit, the list is not
+        worked out again), so a scan that finds nothing new writes nothing. A real change wakes the worker."""
+        data = json.dumps(movie)
+        with self.lock:
+            row = self.db.execute("SELECT data FROM movies WHERE id=?", (movie["id"],)).fetchone()
+            if row and row[0] == data:
+                return False
+            self.revision += 1  # the library list is worked out again (_library_rows)
+            self.db.execute("INSERT INTO movies(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", (movie["id"], data))
+            self.db.commit()
+        self.wake.set()
+        return True
 
     def get(self, movie_id):
         with self.lock:
@@ -2263,6 +2277,57 @@ class App:
         if not movie.get("active", True):
             raise TagError("Movie is no longer in the library.", 404)
         return movie
+
+    def _merge_scanned(self, entry, movie, now):
+        """Bring the stored title (None for a new one) in line with what a scan found in its folder, and store it.
+        _save writes it only if something changed (1.13.2). Call with self.lock held."""
+        changed = movie is None or movie.get("fingerprint") != entry["fingerprint"]
+        if movie is None:
+            movie = {"id": entry["id"], "attempts": 0, "next_retry": 0, "match_source": None}
+        movie.update(entry, active=True)
+        movie["added"] = movie.get("manager_added") or entry["added"]
+        if changed:
+            movie.update(stable_since=now, attempts=0, next_retry=0, candidates=[], candidates_at=0, fanart_options=None, fanart_options_at=0,
+                         fill_next=0, fill_attempts=0, fill_misses=0)
+            if not movie.get("override"):
+                movie["movie_id"] = (entry.get("tvdb_id") if entry["media_type"] == "tv" else entry.get("tmdb_id") or entry.get("imdb_id"))
+                movie["match_source"] = entry.get("source") if movie["movie_id"] else None
+            if movie.get("status") != "fetching":
+                movie.update(status="present" if entry["has_logo"] else "waiting", message="" if entry["has_logo"] else "Waiting for the folder to settle.")
+        if movie.get("status") not in {"queued", "fetching"}:
+            if entry["has_logo"]:
+                movie.update(status="present", message="")
+            elif now - movie.get("stable_since", now) < self.settle:
+                movie.update(status="waiting", message="Waiting for the folder to settle.")
+            elif movie.get("status") != "needs_match" and now >= movie.get("next_retry", 0):
+                movie.update(status="queued" if self.automatic else "missing", message="Queued for a logo." if self.automatic else "", job={"replace": False})
+        self._save(movie)
+
+    def rescan_title(self, movie_id, now=None):
+        """1.13.2: look again at one title's folder only (after Tag filled something in), instead of the whole library.
+        Its counts of what is missing are brought up to date; the next regular scan does the rest."""
+        now = time.time() if now is None else now
+        with self.scan_lock:  # a full scan merging an older look at this folder afterwards would undo this one
+            try:
+                movie = self.get(movie_id)
+                root = self.media_root(movie)
+                prefix = next((p for r, _, p in self.libraries() if str(r) == str(root)), None)
+                if prefix is None:
+                    return False
+                tv = movie.get("media_type") == "tv"
+                items, failures = (scan_tv if tv else scan_movies)(root, prefix, only=movie["folder"])
+            except (OSError, TagError):
+                return False
+            entry = next((e for e in items if e["id"] == movie_id), None)
+            if failures or entry is None:
+                return False
+            with self.lock:
+                try:
+                    stored = self.get(movie_id)
+                except TagError:
+                    return False
+                self._merge_scanned(entry, stored, now)
+        return True
 
     def scan(self, now=None):
         if not self.scan_lock.acquire(blocking=False):
@@ -2294,28 +2359,7 @@ class App:
                 seen = set()
                 for entry in found:
                     seen.add(entry["id"])
-                    movie = stored.get(entry["id"])
-                    changed = movie is None or movie.get("fingerprint") != entry["fingerprint"]
-                    if movie is None:
-                        movie = {"id": entry["id"], "attempts": 0, "next_retry": 0, "match_source": None}
-                    movie.update(entry, active=True)
-                    movie["added"] = movie.get("manager_added") or entry["added"]
-                    if changed:
-                        movie.update(stable_since=now, attempts=0, next_retry=0, candidates=[], candidates_at=0, fanart_options=None, fanart_options_at=0,
-                                     fill_next=0, fill_attempts=0, fill_misses=0)
-                        if not movie.get("override"):
-                            movie["movie_id"] = (entry.get("tvdb_id") if entry["media_type"] == "tv" else entry.get("tmdb_id") or entry.get("imdb_id"))
-                            movie["match_source"] = entry.get("source") if movie["movie_id"] else None
-                        if movie.get("status") != "fetching":
-                            movie.update(status="present" if entry["has_logo"] else "waiting", message="" if entry["has_logo"] else "Waiting for the folder to settle.")
-                    if movie.get("status") not in {"queued", "fetching"}:
-                        if entry["has_logo"]:
-                            movie.update(status="present", message="")
-                        elif now - movie.get("stable_since", now) < self.settle:
-                            movie.update(status="waiting", message="Waiting for the folder to settle.")
-                        elif movie.get("status") != "needs_match" and now >= movie.get("next_retry", 0):
-                            movie.update(status="queued" if self.automatic else "missing", message="Queued for a logo." if self.automatic else "", job={"replace": False})
-                    self._save(movie)
+                    self._merge_scanned(entry, stored.get(entry["id"]), now)
                 # Preserve records for absent titles; a failed subtree scan must not hide them.
                 # Titles from a folder that is no longer watched are hidden (their history stays).
                 for movie in stored.values():
@@ -3128,16 +3172,19 @@ class App:
         return candidates
 
     def queue(self, movie_id, replace=False, candidate_id=None):
+        if candidate_id is not None:
+            candidate_id = str(candidate_id)
+            offered = lambda candidates: any(c["id"] == candidate_id for c in candidates)
+            # A scan forgets the logos it offered whenever the folder changes (an episode arriving, an NFO Tag completed),
+            # often while the picker is open, so ask fanart.tv again before calling the choice stale.
+            if not offered(self.get(movie_id).get("candidates") or []) and not offered(self.candidates(movie_id, refresh=True)):
+                raise TagError("That clear logo is no longer offered for this title. Choose again.", 409)
         with self.lock:
             movie = self.get(movie_id)
             if movie.get("status") == "fetching":
                 raise TagError("This title is already being fetched.", 409)
             if movie.get("has_logo") and not replace:
                 raise TagError("This title already has a logo. Use Replace to change it.", 409)
-            if candidate_id is not None:
-                candidate_id = str(candidate_id)
-                if not any(c["id"] == candidate_id for c in movie.get("candidates", [])):
-                    raise TagError("Choose a current artwork candidate first.", 400)
             movie.update(status="queued", message="Queued for a logo.", job={"replace": bool(replace), "candidate_id": candidate_id}, next_retry=0)
             self._save(movie)
         self.wake.set()
@@ -3376,7 +3423,8 @@ class App:
                 self._save(current)
         if filled:
             LOG.info("Filled in %d item(s) for one title", len(filled))
-            self.rescan.set()  # recount what's missing
+            if not self.rescan_title(movie["id"]):  # recount what's missing in that folder only (1.13.2)
+                self.rescan.set()
         return True
 
     def fill_now(self, media_type=None, ids=None, scope="all"):
@@ -3941,6 +3989,8 @@ class App:
         self.intro_activity = ""
         return len(work)
 
+    WORKER_IDLE = 60  # 1.13.2: was a look every second, which decoded the whole library five times a second
+
     def start(self):
         def scanner():
             while not self.stop_event.is_set():
@@ -3949,6 +3999,7 @@ class App:
                 self.rescan.clear()
         def worker():
             while not self.stop_event.is_set():
+                self.wake.clear()  # cleared before looking, so work that arrives while it looks wakes the wait below at once
                 try:
                     if self.process_one():
                         self.stop_event.wait(0.5)
@@ -3964,8 +4015,9 @@ class App:
                         continue
                 except Exception:
                     LOG.exception("Unexpected worker error")
-                self.wake.wait(1)
-                self.wake.clear()
+                # 1.13.2: nothing to do, so rest. Every change to a title, every scan and every request wakes it;
+                # waits that only run out (retries, a folder settling) are looked at within WORKER_IDLE seconds.
+                self.wake.wait(self.WORKER_IDLE)
         def intros():
             self.stop_event.wait(30)  # let the first scan finish
             while not self.stop_event.is_set():

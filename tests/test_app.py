@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import tempfile
 import time
@@ -186,6 +187,66 @@ class TestTag(unittest.TestCase):
         after = service.library("movie")
         self.assertEqual((after["stats"]["person"], after["movies"][0]["status"]), (1, "needs_match"))
         self.assertIsNot(service._library_rows(), before)
+    def test_a_scan_that_finds_nothing_new_writes_nothing(self):
+        # 1.13.2: a scan used to store every title again each minute (one disk commit each) and rebuild the list.
+        self.movie()
+        self.movie("Other (2001)")
+        self.series()
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        service.scan(now=200)  # settled: the status changes, so this one writes
+        writes, revision, rows = service.db.total_changes, service.revision, service._library_rows()
+        service.scan(now=300)
+        self.assertEqual((service.db.total_changes - writes, service.revision), (0, revision))
+        self.assertIs(service._library_rows(), rows)
+        movie = service.get(rows[0]["item"]["id"])
+        self.assertFalse(service._save(dict(movie)))  # the same title again: not written
+        movie["status"] = "needs_match"
+        service.wake.clear()
+        self.assertTrue(service._save(movie))
+        self.assertEqual(service.db.total_changes - writes, 1)
+        self.assertTrue(service.wake.is_set())  # a real change wakes the worker
+    def test_after_a_fill_only_that_title_is_looked_at_again(self):
+        self.movie()
+        show = self.series()
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        show_id = next(m["id"] for m in service.library()["movies"] if m["media_type"] == "tv")
+        movie_id = next(m["id"] for m in service.library()["movies"] if m["media_type"] == "movie")
+        self.assertEqual(service.get(show_id)["missing_thumbs"], 1)
+        (show/"Season 01"/"S01E01-thumb.jpg").write_bytes(jpeg(400, 225))
+        (self.root/"Example (2020)"/"fanart.jpg").write_bytes(jpeg(1920, 1080))
+        movie_before = service.get(movie_id)
+        with mock.patch.object(app, "scan_movies", wraps=app.scan_movies) as movies:
+            self.assertTrue(service.rescan_title(show_id, now=200))
+        movies.assert_not_called()  # the movie library is not walked
+        self.assertEqual(service.get(show_id)["missing_thumbs"], 0)
+        self.assertEqual(service.get(movie_id), movie_before)  # other titles untouched until the next scan
+        self.assertTrue(service.rescan_title(movie_id, now=200))
+        self.assertTrue(service.get(movie_id)["has_fanart"])
+        shutil.rmtree(show)
+        self.assertFalse(service.rescan_title(show_id, now=300))  # folder gone: the regular scan deals with it
+        self.assertFalse(service.rescan_title("0" * 24))
+    def test_idle_worker_rests_and_new_work_wakes_it(self):
+        self.movie()
+        service = self.create_app(auto_fetch=False)
+        service.scan(now=100)
+        looks = []
+        service.process_one = lambda: looks.append(time.time()) and False
+        service.fill_one = service.warm_thumbnail = service.details_one = lambda *a, **k: False
+        service.WORKER_IDLE = 30
+        service.scan = lambda *a, **k: None
+        service.start()
+        self.addCleanup(service.close)
+        time.sleep(1.5)
+        self.assertEqual(len(looks), 1)  # it used to look every second
+        movie = service.get(service.library()["movies"][0]["id"])
+        movie["status"] = "queued"
+        service._save(movie)
+        deadline = time.time() + 5
+        while len(looks) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(looks), 2)  # a change is looked at at once
     def test_library_page_is_not_sent_again_when_unchanged(self):
         self.movie()
         service = self.create_app(auto_fetch=False)
@@ -330,6 +391,21 @@ class TestTag(unittest.TestCase):
         self.assertEqual(service.library()["counts"], {"total":1,"present":1,"missing":0})
         self.assertEqual((folder/"clearlogo.png").read_bytes(), png())
         self.assertEqual(self.services.calls, [(550,"movie")])
+    def test_chosen_logo_is_added_after_a_scan_forgets_the_offered_ones(self):
+        folder = self.series()  # no clearlogo.png yet
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        show = self.settled(service)
+        self.assertEqual([c["id"] for c in service.candidates(show["id"])], ["1"])  # the picker opens
+        (folder/"Season 01"/"S01E02.mkv").write_bytes(b"new-episode")  # an episode arrives meanwhile
+        service.scan(now=200)
+        self.assertEqual(service.get(show["id"])["candidates"], [])
+        service.queue(show["id"], False, "1")  # Add clear logo
+        self.assertEqual(service.get(show["id"])["status"], "queued")
+        self.assertTrue(service.process_one())
+        self.assertEqual((folder/"clearlogo.png").read_bytes(), png())
+        with self.assertRaises(app.TagError) as gone:
+            service.queue(show["id"], True, "999")
+        self.assertEqual(gone.exception.status, 409)
     def test_existing_logo_not_automatically_replaced(self):
         folder = self.movie()
         (folder/"clearlogo.png").write_bytes(png(10))
