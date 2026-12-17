@@ -34,7 +34,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "1.13.2"
+VERSION = "1.16.0"
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".iso"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -836,13 +836,17 @@ def scan_tv(root, prefix="tv/", only=None):
     return shows, errors
 
 
-def missing_items(movie):
-    """What a title lacks: [{"kind", "count", "label"}]. The page, the counts and Fill missing items all use this list."""
+ART_SETTINGS = ("logo", "poster", "fanart", "banner", "season-poster", "season-banner", "thumb")  # Settings › Artwork (1.14.0)
+
+
+def missing_items(movie, off=()):
+    """What a title lacks: [{"kind", "count", "label"}]. The page, the counts and Fill missing items all use this list.
+    off (1.14.0): the kinds of artwork switched off in Settings; they are never counted as missing."""
     tv = movie.get("media_type") == "tv"
     result = []
     def add(kind, count, one, many):
         count = int(count or 0)
-        if count:
+        if count and kind not in off:
             result.append({"kind": kind, "count": count, "label": one if count == 1 else str(count) + " " + many})
     add("nfo", not movie.get("has_nfo"), "metadata (NFO)", "")
     add("logo", not movie.get("has_logo"), "clear logo", "")
@@ -1646,6 +1650,53 @@ def install_file(root, folder, name, data_dir, movie_id, data, backup_label, exp
         os.close(directory_fd)
 
 
+def remove_file(root, folder, name, data_dir, movie_id, backup_name):
+    """Take one file out of a title folder (1.15.0, Settings › Artwork › Remove). A copy goes to data/backups/<id>/ first,
+    under the name Earlier versions looks for, so it can be put back. Returns the bytes removed, or None when there was
+    no regular file. The file is only removed if it is still the one that was copied."""
+    if not re.fullmatch(r"[^/\\\x00]{1,240}", name) or name.startswith((".", "@")) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", backup_name):
+        raise TagError("Invalid file name.", 400)
+    directory = safe_directory(root, Path(root) / folder)
+    directory_fd = open_movie_directory(root, directory)
+    backup = None
+    try:
+        try:
+            old_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+        except (FileNotFoundError, OSError):
+            return None
+        with os.fdopen(old_fd, "rb") as source:
+            opened = os.fstat(source.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                return None
+            backup_dir = Path(data_dir) / "backups" / movie_id
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup = backup_dir / backup_name
+            copied = 0
+            with backup.open("xb") as target:
+                while True:
+                    block = source.read(1024 * 1024)
+                    if not block:
+                        break
+                    target.write(block)
+                    copied += len(block)
+                target.flush()
+                os.fsync(target.fileno())
+        now = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        live, held = directory.stat(), os.fstat(directory_fd)
+        if (copied != opened.st_size or (now.st_ino, now.st_mtime_ns, now.st_size) != (opened.st_ino, opened.st_mtime_ns, opened.st_size)
+                or (live.st_ino, live.st_dev) != (held.st_ino, held.st_dev)):
+            raise TagError(name + " changed while it was being removed.", 409)
+        os.unlink(name, dir_fd=directory_fd)
+        os.fsync(directory_fd)
+        backup = None
+        return copied
+    finally:
+        if backup is not None:  # nothing was removed: the copy is not an earlier version
+            with contextlib.suppress(OSError):
+                backup.unlink()
+        os.close(directory_fd)
+
+
 def install_jpeg(root, folder, name, data_dir, movie_id, data, backup_label, create_only=False):
     """(width, height) of the saved picture; None when create_only found a file already there."""
     size = jpeg_dimensions(data)
@@ -2063,6 +2114,7 @@ class App:
         self.library_errors = {}  # watched folder -> problem from its last scan (None = fine)
         self.scan_results = []
         self.threads = []
+        self.cleanup_state = {}
         self.fanart_sizes = {}
         self.art_cache = {}
         self.thumb_lock = threading.Lock()
@@ -2094,6 +2146,13 @@ class App:
     def automatic(self):
         """Settings › Fill in missing items automatically (on unless turned off): logos, pictures and NFOs."""
         return self.auto_fetch and self.settings.get("auto_fill", True) is not False
+
+    @property
+    def art_off(self):
+        """Settings › Artwork (1.14.0): the kinds of artwork Tag leaves alone. It never gets them by itself or with Fill
+        missing items and never counts them as missing. Choosing one by hand still works; existing files stay."""
+        chosen = self.settings.get("artwork")
+        return frozenset(kind for kind in ART_SETTINGS if isinstance(chosen, dict) and chosen.get(kind) is False)
 
     @property
     def intros_on(self):
@@ -2130,6 +2189,7 @@ class App:
         files = getattr(self.services, "key_files", {})
         return {"libraries": [{"path": str(path), "type": media_type, "available": path.is_dir() and not path.is_symlink()} for path, media_type, _ in self.libraries()],
                 "scan_seconds": self.interval, "media_base": str(self.media_base), "auto_fill": self.settings.get("auto_fill", True) is not False,
+                "artwork": {kind: kind not in self.art_off for kind in ART_SETTINGS}, "kept": self.kept_size(),
                 "details": self.details_on, "details_counts": self.details_counts(),
                 "intros": self.intros_on, "intro_counts": self.intro_counts(), "listening": listening_available(), "listening_end": credits_listening_available(),
                 "keys": {name: {"saved": bool(keys.get(name)), "file": bool(read_secret(files.get(name)))} for name in KEY_NAMES}}
@@ -2164,6 +2224,11 @@ class App:
             if not isinstance(body["auto_fill"], bool):
                 raise TagError("Choose on or off for automatic filling.")
             settings["auto_fill"] = body["auto_fill"]
+        if "artwork" in body:
+            chosen = body["artwork"]
+            if not isinstance(chosen, dict) or any(kind not in ART_SETTINGS or not isinstance(value, bool) for kind, value in chosen.items()):
+                raise TagError("Choose on or off for each kind of artwork.")
+            settings["artwork"] = {**(settings.get("artwork") if isinstance(settings.get("artwork"), dict) else {}), **chosen}
         if "details" in body:
             if not isinstance(body["details"], bool):
                 raise TagError("Choose on or off for completing NFOs.")
@@ -2197,6 +2262,13 @@ class App:
         with self.lock:
             self.settings = settings
             self.apply_settings()
+            self.revision += 1  # what counts as missing may have changed: the list is worked out again
+            if "logo" in self.art_off:  # logos Tag was about to get by itself are no longer wanted
+                for movie in self._all():
+                    if not movie.get("has_logo") and (movie.get("status") in {"no_logo", "error"} or
+                            (movie.get("status") == "queued" and not (movie.get("job") or {}).get("candidate_id"))):
+                        movie.update(status="missing", message="", job={})
+                        self._save(movie)
         self.rescan.set()
         self.intro_wake.set()
         return self.public_settings()
@@ -2300,7 +2372,8 @@ class App:
             elif now - movie.get("stable_since", now) < self.settle:
                 movie.update(status="waiting", message="Waiting for the folder to settle.")
             elif movie.get("status") != "needs_match" and now >= movie.get("next_retry", 0):
-                movie.update(status="queued" if self.automatic else "missing", message="Queued for a logo." if self.automatic else "", job={"replace": False})
+                wanted = self.automatic and "logo" not in self.art_off
+                movie.update(status="queued" if wanted else "missing", message="Queued for a logo." if wanted else "", job={"replace": False})
         self._save(movie)
 
     def rescan_title(self, movie_id, now=None):
@@ -2457,11 +2530,12 @@ class App:
             if cached and cached[0] == self.revision:
                 return cached[1]
             revision, movies = self.revision, [m for m in self._all() if m.get("active", True)]
+            off = self.art_off
         rows = []
         for movie in movies:
             item = {key: movie.get(key) for key in self.LIBRARY_FIELDS}
             item["has_fanart"] = bool(item.get("has_fanart"))
-            item["missing"] = missing = missing_items(movie)
+            item["missing"] = missing = missing_items(movie, off)
             item["working"] = working = fill_state(movie) == "working" and bool(missing)
             person = movie.get("status") in {"needs_match", "error"} or (bool(missing) and movie.get("fill_outcome") in {"needs_match", "failed"})
             rows.append({"item": item, "movie": movie, "media": movie.get("media_type", "movie"), "person": person,
@@ -2913,6 +2987,142 @@ class App:
         self.rescan.set()
         return {"ok": True, "file": target}
 
+    # ----- Remove switched-off artwork (1.15.0): Settings › Artwork › Remove what is switched off -----
+    def cleanup_files(self, movie, kinds):
+        """(kind, root, folder, name, backup name) for each file of the given kinds a title has. Only the names Tag itself
+        uses: clearlogo.png, poster.jpg, fanart.jpg, banner.jpg, seasonNN-poster/banner.jpg and <video>-thumb.jpg."""
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        named = lambda label: re.sub(r"[^A-Za-z0-9_-]+", "-", label)[:60] + "-" + stamp + "-" + uuid.uuid4().hex[:8] + ".jpg"
+        root, show = self.show_dir(movie)
+        tv = movie.get("media_type") == "tv"
+        if "logo" in kinds and file_version(show / "clearlogo.png"):
+            yield "logo", root, movie["folder"], "clearlogo.png", stamp + "-" + uuid.uuid4().hex + ".png"
+        for kind in ("poster", "fanart") + (("banner",) if tv else ()):
+            if kind in kinds and file_version(show / ART_KINDS[kind]["file"]):
+                yield kind, root, movie["folder"], ART_KINDS[kind]["file"], named(kind)
+        if not tv:
+            return
+        if "season-poster" in kinds or "season-banner" in kinds:
+            for entry in sorted(show.iterdir(), key=lambda p: p.name.casefold()):
+                match = re.fullmatch(r"(?i)season(?:(\d{1,4})|-(specials))-(poster|banner)\.jpg", entry.name)
+                kind = "season-" + match.group(3).lower() if match else None
+                if kind in kinds and file_version(entry):
+                    yield kind, root, movie["folder"], entry.name, named(self.art_label(kind, 0 if match.group(2) else int(match.group(1))))
+        if "thumb" in kinds:
+            folders = self.season_dirs(show)
+            numbers = set(folders) | {episode_numbers(p.name)[0] for p in show.iterdir()
+                                      if p.suffix.lower() in VIDEO_EXTENSIONS and episode_numbers(p.name)[0] is not None}
+            for season in sorted(numbers, key=lambda n: (n == 0, n)):
+                for video in self.season_videos(show, folders, season):
+                    picture = video.with_name(video.stem + "-thumb.jpg")
+                    if file_version(picture):
+                        yield ("thumb", root, str(video.parent.relative_to(root)), picture.name,
+                               named(self.art_label("thumb", episode=str(video.relative_to(show)))))
+
+    def kept_size(self):
+        """How much the kept copies take up: every earlier version in data/backups (replaced and removed files)."""
+        files = size = 0
+        for folder, _, names in os.walk(self.data_dir / "backups"):
+            for name in names:
+                with contextlib.suppress(OSError):
+                    info = os.lstat(os.path.join(folder, name))
+                    if stat.S_ISREG(info.st_mode):
+                        files, size = files + 1, size + info.st_size
+        return {"files": files, "bytes": size}
+
+    def kept_delete(self, confirm=False):
+        """Delete every kept copy for good (1.16.0, Settings › Artwork › Delete kept copies). Only regular files in
+        data/backups/<title id>/; nothing in the media folders. After this no earlier version can be put back."""
+        if confirm is not True:
+            raise TagError("Confirm that the kept copies should be deleted.")
+        if self.cleanup_state.get("running"):
+            raise TagError("Tag is removing artwork. Try again when it has finished.", 409)
+        base = self.data_dir / "backups"
+        deleted = size = failed = 0
+        if base.is_dir() and not base.is_symlink():
+            for folder in sorted(base.iterdir()):
+                if folder.is_symlink() or not folder.is_dir():
+                    continue
+                for entry in sorted(folder.iterdir()):
+                    try:
+                        info = entry.lstat()
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        entry.unlink()
+                        deleted, size = deleted + 1, size + info.st_size
+                    except OSError:
+                        failed += 1
+                with contextlib.suppress(OSError):
+                    folder.rmdir()  # only when empty
+        LOG.info("Deleted %d kept copies (%d bytes)", deleted, size)
+        return {"deleted": deleted, "bytes": size, "failed": failed, "kept": self.kept_size()}
+
+    def cleanup_counts(self):
+        """What Remove would take: {kind: {"files", "bytes"}} for each kind that is switched off."""
+        off = self.art_off
+        counts = {kind: {"files": 0, "bytes": 0} for kind in ART_SETTINGS if kind in off}
+        with self.lock:
+            movies = [m for m in self._all() if m.get("active", True)]
+        for movie in movies:
+            with contextlib.suppress(OSError, TagError):
+                for kind, root, folder, name, _ in self.cleanup_files(movie, off):
+                    counts[kind]["files"] += 1
+                    with contextlib.suppress(OSError):
+                        counts[kind]["bytes"] += (Path(root) / folder / name).lstat().st_size
+        return counts
+
+    def cleanup_run(self, kinds):
+        """Remove every file of the given switched-off kinds, title by title. A kind switched on again meanwhile is left."""
+        state = self.cleanup_state
+        with self.lock:
+            movies = [m for m in self._all() if m.get("active", True)]
+        state.update(titles=len(movies))
+        try:
+            for movie in movies:
+                wanted = set(kinds) & self.art_off
+                if self.stop_event.is_set() or not wanted:
+                    break
+                try:
+                    files = list(self.cleanup_files(movie, wanted))
+                except (OSError, TagError):
+                    state["failed"] += 1
+                    files = []
+                for kind, root, folder, name, backup_name in files:
+                    if self.stop_event.is_set() or kind not in self.art_off:
+                        continue
+                    try:
+                        size = remove_file(root, folder, name, self.data_dir, movie["id"], backup_name)
+                    except (OSError, TagError):
+                        state["failed"] += 1
+                        continue
+                    if size is not None:
+                        state["removed"] += 1
+                        state["bytes"] += size
+                        state["by_kind"][kind] = state["by_kind"].get(kind, 0) + 1
+                state["done"] += 1
+        finally:
+            state.update(running=False, finished=time.time())
+            LOG.info("Removed %d switched-off artwork file(s)", state["removed"])
+            self.rescan.set()
+        return state
+
+    def cleanup_start(self, kinds, wait=False):
+        if not isinstance(kinds, list) or not kinds or any(kind not in ART_SETTINGS for kind in kinds):
+            raise TagError("Choose which kinds of artwork to remove.")
+        if set(kinds) - self.art_off:
+            raise TagError("Only artwork that is switched off in Settings can be removed. Save your settings first.", 409)
+        with self.lock:
+            if self.cleanup_state.get("running"):
+                raise TagError("Tag is already removing artwork.", 409)
+            self.cleanup_state = {"running": True, "kinds": sorted(set(kinds)), "started": time.time(), "finished": None,
+                                  "titles": 0, "done": 0, "removed": 0, "bytes": 0, "failed": 0, "by_kind": {}}
+        if wait:
+            return self.cleanup_run(kinds)
+        thread = threading.Thread(target=self.cleanup_run, args=(kinds,), name="tag-cleanup", daemon=True)
+        thread.start()
+        self.threads = [t for t in self.threads if t.is_alive()] + [thread]
+        return self.cleanup_state
+
     # ----- Seasons and episodes -----
     def season_dirs(self, show):
         """{season number: [season folders]} plus videos directly in the show folder grouped by their SxxEyy."""
@@ -3197,7 +3407,9 @@ class App:
             if movie.get("status") == "fetching":
                 raise TagError("Wait for the current download before changing the match.", 409)
             movie.update(override=int(tmdb_id), movie_id=int(tmdb_id), match_source="manual", candidates=[], candidates_at=0, fanart_options=None, fanart_options_at=0, attempts=0, next_retry=0)
-            if not movie.get("has_logo"):
+            if not movie.get("has_logo") and "logo" in self.art_off:
+                movie.update(status="missing", message="")
+            elif not movie.get("has_logo"):
                 movie.update(status="queued", message="Movie matched. Queued for a logo.", job={"replace": False})
             else:
                 movie.update(status="present", message="Movie match saved. Use Replace to change its logo.")
@@ -3244,6 +3456,8 @@ class App:
 
     def fetch_missing(self, media_type=None):
         count = 0
+        if "logo" in self.art_off:
+            return count
         for movie in self.library()["movies"]:
             if (media_type is None or movie["media_type"] == media_type) and not movie["has_logo"] and movie["status"] not in {"fetching", "queued", "needs_match", "waiting"}:
                 self.queue(movie["id"])
@@ -3266,10 +3480,7 @@ class App:
         return 30 * 24 * 3600, "in a month"
 
     def fill_needed(self, movie):
-        tv = movie.get("media_type") == "tv"
-        return (not movie.get("has_nfo") or not movie.get("has_poster") or not movie.get("has_fanart") or
-                (tv and (not movie.get("has_banner") or bool(movie.get("missing_season_posters")) or bool(movie.get("missing_thumbs"))
-                         or bool(movie.get("missing_episode_nfos")))))
+        return any(item["kind"] != "logo" for item in missing_items(movie, self.art_off))
 
     def auto_art(self, movie_id, kind, season=None, episode=None):
         """Save the best available picture if the file is still missing. True = saved, False = none available, "exists"."""
@@ -3342,8 +3553,9 @@ class App:
                 problems.append("Tag couldn't write in the folder. Check its permissions.")
         root, show = self.show_dir(movie)
         attempt("NFO", lambda: self.auto_nfo(movie_id, "title"))
+        off = self.art_off
         for kind in ("poster", "fanart") + (("banner",) if tv else ()):
-            if not file_version(show / ART_KINDS[kind]["file"]):
+            if kind not in off and not file_version(show / ART_KINDS[kind]["file"]):
                 attempt(ART_KINDS[kind]["label"].lower(), lambda kind=kind: self.auto_art(movie_id, kind))
         if tv:
             folders = self.season_dirs(show)
@@ -3354,9 +3566,9 @@ class App:
                 if not videos:
                     continue
                 label = "Specials" if season == 0 else "Season %d" % season
-                if not file_version(show / self.season_art_name(show, season, "poster")):
+                if "season-poster" not in off and not file_version(show / self.season_art_name(show, season, "poster")):
                     attempt(label + " poster", lambda season=season: self.auto_art(movie_id, "season-poster", season))
-                if not file_version(show / self.season_art_name(show, season, "banner")):
+                if "season-banner" not in off and not file_version(show / self.season_art_name(show, season, "banner")):
                     attempt(label + " banner", lambda season=season: self.auto_art(movie_id, "season-banner", season), optional=True)
                 for video in videos:
                     episode = str(video.relative_to(show))
@@ -3364,7 +3576,7 @@ class App:
                     name = "S%02dE%02d" % numbers_ if numbers_[0] is not None and numbers_[1] is not None else video.stem
                     if not file_version(video.with_suffix(".nfo")):
                         attempt(name + " NFO", lambda episode=episode: self.auto_nfo(movie_id, "episode", episode=episode))
-                    if not file_version(video.with_name(video.stem + "-thumb.jpg")):
+                    if "thumb" not in off and not file_version(video.with_name(video.stem + "-thumb.jpg")):
                         attempt(name + " picture", lambda episode=episode: self.auto_art(movie_id, "thumb", episode=episode))
         return filled, unavailable, problems
 
@@ -3442,7 +3654,7 @@ class App:
                     continue
                 if ids is not None and movie["id"] not in ids:
                     continue
-                missing = missing_items(movie)
+                missing = missing_items(movie, self.art_off)
                 if not missing:
                     continue
                 took = False
@@ -3453,7 +3665,7 @@ class App:
                     for item in missing:
                         if item["kind"] != "logo":
                             assets[item["kind"]] = assets.get(item["kind"], 0) + item["count"]
-                if not movie.get("has_logo"):
+                if not movie.get("has_logo") and "logo" not in self.art_off:
                     if movie.get("status") == "needs_match":
                         waiting_match += 1
                         took = True
@@ -4146,6 +4358,10 @@ def handler_for(app, static_dir=None):
                     action = app.save_nfo if match[2] == "nfo" else app.nfo_preview
                     return self.respond(200, action(match[1], body.get("level", "title"), body, body.get("season"), body.get("episode"), body.get("file")))
                 body = self.read_json(65536)
+                if path == "/api/kept/delete":
+                    return self.respond(200, app.kept_delete(body.get("confirm")))
+                if path == "/api/cleanup":
+                    return self.respond(202, {"job": app.cleanup_start(body.get("kinds"))})
                 if path == "/api/settings/check":
                     return self.respond(200, {"keys": app.check_keys(body.get("keys"))})
                 if path == "/api/scan":
@@ -4187,6 +4403,8 @@ def handler_for(app, static_dir=None):
                                                      q.get("offset", 0), q.get("limit"), include), revalidate=True)
             if path == "/api/settings":
                 return self.respond(200, app.public_settings())
+            if path == "/api/cleanup":
+                return self.respond(200, {"job": app.cleanup_state, "kept": app.kept_size(), **({} if q.get("counts") == "0" else {"kinds": app.cleanup_counts()})})
             if path == "/api/folders":
                 return self.respond(200, app.folders(q.get("path")))
             if match:

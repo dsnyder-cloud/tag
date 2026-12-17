@@ -1370,7 +1370,8 @@
     catch (error) { if (finishView(route, token)) showDialogError(error.message, token); return; }
     if (!live(token)) return;
     const libraries = settings.libraries.map(entry => ({ path: entry.path, type: entry.type, available: entry.available }));
-    const initial = JSON.stringify([libraries.map(({ path, type }) => [path, type]), settings.scan_seconds, settings.auto_fill !== false, settings.intros !== false, settings.details !== false]);
+    const artKinds = [['logo', 'Clear logos'], ['poster', 'Posters'], ['fanart', 'Backgrounds'], ['banner', 'Banners'], ['season-poster', 'Season posters'], ['season-banner', 'Season banners'], ['thumb', 'Episode pictures']];
+    const initial = JSON.stringify([libraries.map(({ path, type }) => [path, type]), settings.scan_seconds, settings.auto_fill !== false, settings.intros !== false, settings.details !== false, artKinds.map(([kind]) => (settings.artwork || {})[kind] !== false)]);
     const form = node('form', 'settings'); form.noValidate = true;
     const folders = node('section', 'settings-section');
     folders.append(node('h3', '', 'Folders to watch'));
@@ -1433,7 +1434,124 @@
       choice.addEventListener('click', () => { autoFill = value; drawAuto(); changed(); }); return choice;
     }));
     drawAuto();
-    fill.append(autoGroup, node('p', 'nfo-note', 'Tag gets missing NFOs, clear logos, posters, backgrounds, banners, season posters and episode pictures. It never replaces a file that is already there. “Only when I ask” waits for Fill missing items.'));
+    fill.append(autoGroup, node('p', 'nfo-note', 'Tag gets missing NFOs and the artwork chosen below. It never replaces a file that is already there. “Only when I ask” waits for Fill missing items.'));
+    const look = node('section', 'settings-section');
+    look.append(node('h3', '', 'Appearance'));
+    const lookGroup = node('div', 'filter-group fit'); lookGroup.setAttribute('role', 'group'); lookGroup.setAttribute('aria-label', 'Appearance');
+    const drawLook = () => lookGroup.replaceChildren(...[['system', 'Same as this device'], ['light', 'Light'], ['dark', 'Dark']].map(([value, text]) => {
+      const choice = node('button', `filter${window.tagTheme.get() === value ? ' active' : ''}`, text); choice.type = 'button'; choice.setAttribute('aria-pressed', String(window.tagTheme.get() === value));
+      choice.addEventListener('click', () => { window.tagTheme.set(value); drawLook(); }); return choice;
+    }));
+    drawLook();
+    look.append(lookGroup, node('p', 'nfo-note', 'Changes at once and is remembered in this browser only.'));
+    const art = node('section', 'settings-section');
+    art.append(node('h3', '', 'Artwork'));
+    const artOn = Object.fromEntries(artKinds.map(([kind]) => [kind, (settings.artwork || {})[kind] !== false]));
+    const artList = node('div', 'art-choices');
+    for (const [kind, label] of artKinds) {
+      const row = node('div', 'art-choice'); row.append(node('span', '', label));
+      const group = node('div', 'filter-group'); group.setAttribute('role', 'group'); group.setAttribute('aria-label', label);
+      const draw = () => group.replaceChildren(...[[true, 'Get'], [false, 'Off']].map(([value, text]) => {
+        const choice = node('button', `filter${artOn[kind] === value ? ' active' : ''}`, text); choice.type = 'button'; choice.setAttribute('aria-pressed', String(artOn[kind] === value));
+        choice.addEventListener('click', () => { artOn[kind] = value; draw(); changed(); }); return choice;
+      }));
+      draw(); row.append(group); artList.append(row);
+    }
+    art.append(artList, node('p', 'nfo-note', 'A kind that is off is not fetched and not counted as missing. Files already in your folders stay, and you can still choose one yourself on a title’s page.'));
+    // 1.15.0: remove the files of kinds that are switched off (saved settings only). Each one is copied to Earlier versions first.
+    const savedOff = artKinds.filter(([kind]) => (settings.artwork || {})[kind] === false);
+    const cleanup = node('div', 'art-cleanup');
+    const megabytes = bytes => bytes >= 1073741824 ? `${(bytes / 1073741824).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB` : bytes >= 1048576 ? `${(bytes / 1048576).toLocaleString(undefined, { maximumFractionDigits: bytes >= 104857600 ? 0 : 1 })} MB` : `${Math.max(1, Math.round(bytes / 1024)).toLocaleString()} KB`;
+    const files = count => `${count.toLocaleString()} ${count === 1 ? 'file' : 'files'}`;
+    const cleanupNote = text => node('p', 'nfo-note', text);
+    const watchCleanup = async () => {
+      for (;;) {
+        let job, kept;
+        try { const answer = await api('/api/cleanup?counts=0'); job = answer.job || {}; kept = answer.kept; } catch (error) { cleanup.replaceChildren(cleanupNote(error.message)); return; }
+        if (!live(token)) return;
+        if (!job.running) {
+          const failed = job.failed ? ` ${files(job.failed)} couldn’t be removed and are still in place.` : '';
+          cleanup.replaceChildren(cleanupNote(`Removed ${files(job.removed || 0)} (${megabytes(job.bytes || 0)}). A copy of each is in Earlier versions on its title’s page.${failed}`));
+          drawKept(kept); refresh(); return;
+        }
+        cleanup.replaceChildren(cleanupNote(`Removing… ${(job.removed || 0).toLocaleString()} files so far (${(job.done || 0).toLocaleString()} of ${(job.titles || 0).toLocaleString()} titles looked at). You can close Settings; Tag carries on.`));
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    };
+    const drawCleanup = async () => {
+      cleanup.replaceChildren(cleanupNote('Counting…'));
+      let found;
+      try { found = await api('/api/cleanup'); } catch (error) { cleanup.replaceChildren(cleanupNote(error.message)); return; }
+      if (!live(token)) return;
+      if ((found.job || {}).running) return watchCleanup();
+      const rows = savedOff.filter(([kind]) => (found.kinds[kind] || {}).files);
+      if (!rows.length) { cleanup.replaceChildren(cleanupNote('Nothing to remove: your folders have no files of the kinds that are off.')); return; }
+      const picked = Object.fromEntries(rows.map(([kind]) => [kind, true]));
+      const list = node('div', 'art-choices');
+      const go = node('button', 'button small secondary', ''); go.type = 'button';
+      const total = () => rows.filter(([kind]) => picked[kind]).reduce((sum, [kind]) => sum + found.kinds[kind].files, 0);
+      const label = () => { go.textContent = `Remove ${files(total())}…`; go.disabled = !total(); };
+      for (const [kind, text] of rows) {
+        const row = node('label', 'art-choice art-remove'); const box = node('input'); box.type = 'checkbox'; box.checked = true;
+        box.addEventListener('change', () => { picked[kind] = box.checked; label(); });
+        const name = node('span', '', text); const lead = node('span', 'art-remove-name'); lead.append(box, name);
+        row.append(lead, node('span', 'art-remove-count', `${files(found.kinds[kind].files)} · ${megabytes(found.kinds[kind].bytes)}`));
+        list.append(row);
+      }
+      label();
+      const ask = node('div', 'art-confirm'); ask.hidden = true;
+      go.addEventListener('click', () => {
+        const yes = node('button', 'button small primary', `Remove ${files(total())}`); yes.type = 'button';
+        const no = node('button', 'button small quiet', 'Keep them'); no.type = 'button';
+        no.addEventListener('click', () => { ask.hidden = true; go.hidden = false; go.focus(); });
+        yes.addEventListener('click', async () => {
+          yes.disabled = true;
+          try { await api('/api/cleanup', { kinds: rows.filter(([kind]) => picked[kind]).map(([kind]) => kind) }); }
+          catch (error) { cleanup.replaceChildren(cleanupNote(error.message)); return; }
+          watchCleanup();
+        });
+        ask.replaceChildren(node('span', '', `Remove ${files(total())} from your movie and show folders?`), yes, no);
+        ask.hidden = false; go.hidden = true; yes.focus();
+      });
+      cleanup.replaceChildren(list, go, ask, cleanupNote('Only files with the names Tag uses are removed. A copy of each is kept in Earlier versions on its title’s page, so any of them can be put back.'));
+    };
+    // 1.16.0: the kept copies can be deleted for good, after one question on the page.
+    const keptBox = node('div', 'art-cleanup art-kept');
+    const keptNote = node('p', 'nfo-note');
+    const drawKept = (kept, said) => {
+      keptNote.textContent = said || (kept && kept.files ? `Kept copies (Earlier versions of replaced and removed files): ${files(kept.files)}, ${megabytes(kept.bytes)} on the NAS.` : 'Kept copies (Earlier versions): none.');
+      keptBox.replaceChildren(keptNote);
+      if (!kept || !kept.files) return;
+      const open = node('button', 'button small secondary', 'Delete kept copies…'); open.type = 'button';
+      const ask = node('div', 'art-confirm'); ask.hidden = true;
+      open.addEventListener('click', () => {
+        const yes = node('button', 'button small primary', `Delete ${files(kept.files)} for good`); yes.type = 'button';
+        const no = node('button', 'button small quiet', 'Keep them'); no.type = 'button';
+        no.addEventListener('click', () => { ask.hidden = true; open.hidden = false; open.focus(); });
+        yes.addEventListener('click', async () => {
+          yes.disabled = true;
+          let done;
+          try { done = await api('/api/kept/delete', { confirm: true }); } catch (error) { drawKept(kept, error.message); return; }
+          if (!live(token)) return;
+          const left = done.failed ? ` ${files(done.failed)} couldn’t be deleted.` : '';
+          drawKept(done.kept, `Deleted ${files(done.deleted)} (${megabytes(done.bytes)}).${left}` + (done.kept.files ? ` ${files(done.kept.files)} still kept.` : ''));
+        });
+        ask.replaceChildren(node('span', '', `Delete all ${files(kept.files)} (${megabytes(kept.bytes)})? Earlier versions can’t be put back after this. Nothing in your movie and show folders changes.`), yes, no);
+        ask.hidden = false; open.hidden = true; yes.focus();
+      });
+      keptBox.append(open, ask);
+    };
+    drawKept(settings.kept);
+    if (savedOff.length) {
+      const start = node('button', 'button small secondary', 'Remove artwork that is switched off…'); start.type = 'button';
+      start.addEventListener('click', () => {
+        if (artKinds.some(([kind]) => artOn[kind] !== ((settings.artwork || {})[kind] !== false))) { cleanup.replaceChildren(start, cleanupNote('Save your settings first, then open Settings again.')); return; }
+        drawCleanup();
+      });
+      cleanup.append(start);
+      art.append(node('h4', 'art-cleanup-title', 'Clean up'), cleanup);
+    }
+    art.append(keptBox);
     const details = node('section', 'settings-section');
     details.append(node('h3', '', 'Complete existing NFOs'));
     let detailsOn = settings.details !== false;
@@ -1508,12 +1626,12 @@
     const pending = node('span', 'dirty-note', 'Unsaved changes'); pending.hidden = true;
     const save = node('button', 'button primary', 'Save settings'); save.type = 'submit';
     actions.append(pending, save);
-    const isDirty = () => JSON.stringify([libraries.map(({ path, type }) => [path, type]), Number(select.value), autoFill, introsOn, detailsOn]) !== initial || Object.keys(draftKeys()).length > 0;
+    const isDirty = () => JSON.stringify([libraries.map(({ path, type }) => [path, type]), Number(select.value), autoFill, introsOn, detailsOn, artKinds.map(([kind]) => artOn[kind])]) !== initial || Object.keys(draftKeys()).length > 0;
     const changed = () => { pending.hidden = !isDirty(); };
     form.addEventListener('submit', async event => {
       event.preventDefault();
       $('dialog-error').hidden = true;
-      const body = { libraries: libraries.map(({ path, type }) => ({ path, type })), scan_seconds: Number(select.value), auto_fill: autoFill, intros: introsOn, details: detailsOn, keys: draftKeys() };
+      const body = { libraries: libraries.map(({ path, type }) => ({ path, type })), scan_seconds: Number(select.value), auto_fill: autoFill, artwork: artOn, intros: introsOn, details: detailsOn, keys: draftKeys() };
       save.disabled = true; save.textContent = 'Saving…';
       try {
         await api('/api/settings', body);
@@ -1524,7 +1642,7 @@
       } catch (error) { showDialogError(error.message, token); }
       finally { if (live(token)) { save.disabled = false; save.textContent = 'Save settings'; } }
     });
-    form.append(folders, scan, fill, details, intros, keys, actions);
+    form.append(folders, scan, fill, art, details, intros, keys, look, actions);
     if (!finishView(route, token, form)) return;
     state.guard = { owner: token, what: 'Settings', dirty: () => live(token) && isDirty(), discard: () => {}, persist: () => {}, focus: () => save.focus() };
     if (route.browse) browse(); else $('dialog-title').focus({ preventScroll: true });

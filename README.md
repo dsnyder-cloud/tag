@@ -16,11 +16,14 @@ Artwork comes from [fanart.tv](https://fanart.tv), [TMDB](https://www.themoviedb
 - **Works as things arrive.** New movie folders and new episodes are filled in about a minute after they settle. Anything no provider has yet is checked again daily for a week, then weekly, then monthly.
 - **Lets you choose.** Each title opens to its details: clear logo, poster, background and NFO, and for shows each season (season posters and banners, then each episode's picture and NFO). Missing items are buttons that open the right picker. Pick from every option the providers have, or upload your own.
 - **Marks TV intros and credits.** Each episode gets an `.edl` file with its intro and, when Tag is sure, where its credits start (each as `start end 3`), so players that read .edl files can offer Skip or move on to the next episode. Tag listens for the theme and closing music the episodes of a season share, so the times fit your own files (needs `fpcalc` and `ffmpeg`, included in the Docker image; under a minute per episode on a small NAS, once). When listening can't tell, it asks the free community databases TheIntroDB and IntroDB. Settings › TV intros and credits turns it off.
+- **Gets only the artwork you want.** In Settings, each kind (clear logos, posters, backgrounds, banners, season posters, season banners, episode pictures) is set to Get or Off. A kind that is off is not fetched and not counted as missing.
+- **Cleans up what you switched off.** Settings can remove the files of kinds that are off: it counts them first, asks once, and only removes files with the names Tag uses. A copy of each goes to Earlier versions, so any of them can be put back.
 - **Edits NFOs safely.** The NFO editor changes only the fields you edit and keeps everything else in the file. "Fill from TMDB/TheTVDB" proposes values; "Edit XML" edits the file directly.
-- **Keeps backups.** Whenever Tag replaces a file because you asked it to, the old one is kept in its data folder. Each title's Earlier versions lists them, and you can put one back.
+- **Keeps backups.** Whenever Tag replaces a file because you asked it to, the old one is kept in its data folder. Each title's Earlier versions lists them, and you can put one back. Settings shows how much space these copies take, and can delete them for good when you no longer want them.
 - **Easy to pick up again.** The front page says how many titles need attention and what is missing; searches, filters and open titles are in the address, so Back, Forward and reloading keep your place.
 - **Stays quick with a big library.** The lists load 100 titles at a time and fetch more as you scroll. Search, filters and sorting still cover the whole library.
 - **Shows what's missing.** Each row lists what's missing, and the Needs attention filter shows only incomplete titles. The Movies and TV Shows buttons have a green or red light for the health of their folders.
+- **Light and dark.** Tag follows your system's light or dark appearance, or you can pick one in Settings.
 
 ## Before you start
 

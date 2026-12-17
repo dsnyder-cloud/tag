@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import tempfile
@@ -1063,6 +1064,258 @@ class TestTag(unittest.TestCase):
         text = (folder/"movie.nfo").read_text()
         for kept in ("<title>Draft title</title>", "<plot>From XML</plot>", "<tagline>Both kept</tagline>", "<!-- inner note -->", "<codec>h264</codec>"):
             self.assertIn(kept, text)
+
+    def test_each_kind_of_artwork_can_be_switched_off(self):
+        movie = self.movie(nfo=False)
+        show = self.series(nfo=False)
+        self.services.existing = [{"path": "/movies/Example (2020)", "tmdbId": 550}, {"path": "/tv/Foundation (2021)", "tvdbId": 366972}]
+        service = self.create_app(auto_fetch=True, tv_root=self.tv)
+        self.assertTrue(all(service.public_settings()["artwork"].values()))  # everything is on until switched off
+        for bad in ({"cover": False}, {"banner": "no"}, ["banner"]):
+            with self.assertRaises(app.TagError):
+                service.save_settings({"artwork": bad})
+        service.save_settings({"artwork": {"banner": False, "season-banner": False, "thumb": False, "logo": False}})
+        service.save_settings({"artwork": {"fanart": False}})  # a later save keeps the earlier choices
+        chosen = service.public_settings()["artwork"]
+        self.assertEqual({kind for kind, on in chosen.items() if not on}, {"banner", "season-banner", "thumb", "logo", "fanart"})
+        self.assertEqual(json.loads((self.data/"settings.json").read_text())["artwork"]["banner"], False)
+        service.scan(now=100)
+        service.scan(now=1000)
+        items = {m["folder"]: m for m in service.library()["movies"]}
+        self.assertEqual({m["status"] for m in items.values()}, {"missing"})  # no logo is queued
+        self.assertFalse(service.process_one())
+        self.assertEqual(service.fetch_missing(), 0)
+        kinds = lambda folder: {entry["kind"] for entry in items[folder]["missing"]}
+        self.assertEqual(kinds("Example (2020)"), {"nfo", "poster"})
+        self.assertEqual(kinds("Foundation (2021)"), {"nfo", "poster", "season-poster", "episode-nfo"})
+        asked = service.fill_now()
+        self.assertEqual(asked["logos"], 0)
+        self.assertNotIn("banner", asked["assets"])
+        self.assertTrue(service.fill_one(now=1000))
+        self.assertTrue(service.fill_one(now=1000))
+        self.assertFalse(service.process_one())
+        for name in ("tvshow.nfo", "poster.jpg", "season01-poster.jpg", "Season 01/S01E01.nfo"):
+            self.assertTrue((show/name).is_file(), name)
+        for name in ("fanart.jpg", "banner.jpg", "season01-banner.jpg", "Season 01/S01E01-thumb.jpg", "clearlogo.png"):
+            self.assertFalse((show/name).exists(), name)
+        self.assertTrue((movie/"poster.jpg").is_file())
+        self.assertFalse((movie/"fanart.jpg").exists())
+        self.assertFalse((movie/"clearlogo.png").exists())
+        service.scan(now=1100)
+        rows = service.library()["movies"]
+        self.assertTrue(all(not row["missing"] for row in rows), [row["missing"] for row in rows])  # nothing is counted as missing
+        self.assertFalse(service.fill_one(now=99999))
+        # Switched on again: counted as missing and fetched like before.
+        service.save_settings({"artwork": {"banner": True, "fanart": True, "logo": True}})
+        later = time.time() + 3600  # the fill looked at the folders again at the real time; let them settle
+        service.scan(now=later)
+        items = {m["folder"]: m for m in service.library()["movies"]}
+        self.assertEqual(kinds("Foundation (2021)"), {"logo", "fanart", "banner"})
+        self.assertEqual(items["Foundation (2021)"]["status"], "queued")
+        self.assertTrue(service.fill_one(now=later))
+        self.assertTrue(service.fill_one(now=later))
+        self.assertTrue((show/"banner.jpg").is_file())
+        self.assertTrue((show/"fanart.jpg").is_file())
+        self.assertFalse((show/"season01-banner.jpg").exists())  # still off
+        self.assertFalse((show/"Season 01"/"S01E01-thumb.jpg").exists())
+
+    def test_every_colour_has_a_dark_and_a_light_value(self):
+        static = Path(app.__file__).parent/"static"
+        style, theme = (static/"style.css").read_text(), (static/"theme.css").read_text()
+        # Only the checkerboards behind logos and the picture viewer keep a fixed (dark) colour.
+        fixed = re.sub(r"repeating-conic-gradient\([^)]*\)|\.lightbox\{[^}]*\}", "", style)
+        self.assertEqual(re.findall(r"#[0-9a-fA-F]{3,8}\b", fixed), [])
+        used = set(re.findall(r"var\((--c-[0-9a-f]{6,8})\)", style))
+        self.assertGreater(len(used), 100)
+        blocks = re.findall(r"\{((?:color-scheme:\w+;)?--c-[^{}]*)\}", theme)
+        self.assertEqual(len(blocks), 4)  # dark, light for the device, light when chosen, the parts kept dark
+        values = [dict(re.findall(r"(--c-[0-9a-f]{6,8}):(#[0-9a-f]{6,8});", block)) for block in blocks]
+        for defined in values:
+            self.assertEqual(used - set(defined), set())
+        dark, device, chosen, kept = values
+        self.assertTrue(all(value == "#" + name[4:] for name, value in dark.items()))  # dark is exactly as before
+        self.assertEqual(device, chosen)
+        self.assertEqual(kept, dark)
+        self.assertNotEqual(chosen["--c-0b1116"], dark["--c-0b1116"])
+        page = (static/"index.html").read_text()
+        self.assertLess(page.index("/static/theme.js"), page.index("/static/theme.css"))
+        self.assertLess(page.index("/static/theme.css"), page.index("/static/style.css"))
+        self.assertIn("localStorage", (static/"theme.js").read_text())
+
+    def test_switched_off_artwork_can_be_removed_and_put_back(self):
+        movie = self.movie()
+        show = self.series()
+        (show/"Season 01"/"S01E02.mkv").write_bytes(b"e2")
+        made = {}
+        for path, size in ((movie/"poster.jpg", (1000, 1500)), (movie/"fanart.jpg", (1920, 1080)), (show/"poster.jpg", (1000, 1500)),
+                           (show/"banner.jpg", (1000, 185)), (show/"season01-poster.jpg", (1000, 1500)), (show/"season01-banner.jpg", (1000, 185)),
+                           (show/"season-specials-banner.jpg", (1000, 185)), (show/"Season 01"/"S01E01-thumb.jpg", (1280, 720)),
+                           (show/"Season 01"/"S01E02-thumb.jpg", (1280, 720))):
+            made[path] = jpeg(*size, path.name.encode())
+            path.write_bytes(made[path])
+        (show/"folder.jpg").write_bytes(b"not a name Tag uses")
+        (show/"Season 01"/"S01E09-thumb.jpg").write_bytes(b"no such episode")
+        PNG = png(10)
+        (movie/"clearlogo.png").write_bytes(PNG)
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        with self.assertRaises(app.TagError):  # nothing is switched off yet
+            service.cleanup_start(["banner"], wait=True)
+        self.assertEqual(service.kept_size(), {"files": 0, "bytes": 0})
+        service.save_settings({"artwork": {"banner": False, "season-banner": False, "thumb": False, "logo": False}})
+        with self.assertRaises(app.TagError):  # posters are still on
+            service.cleanup_start(["banner", "poster"], wait=True)
+        for bad in (None, [], ["cover"], "banner"):
+            with self.assertRaises(app.TagError):
+                service.cleanup_start(bad, wait=True)
+        counts = service.cleanup_counts()
+        self.assertEqual({kind: entry["files"] for kind, entry in counts.items()}, {"logo": 1, "banner": 1, "season-banner": 2, "thumb": 2})
+        self.assertEqual(counts["banner"]["bytes"], len(made[show/"banner.jpg"]))
+        # Only the kinds asked for go, although more are switched off.
+        state = service.cleanup_start(["banner", "season-banner", "thumb"], wait=True)
+        self.assertEqual((state["running"], state["removed"], state["failed"]), (False, 5, 0))
+        self.assertEqual(state["by_kind"], {"banner": 1, "season-banner": 2, "thumb": 2})
+        for name in ("banner.jpg", "season01-banner.jpg", "season-specials-banner.jpg", "Season 01/S01E01-thumb.jpg", "Season 01/S01E02-thumb.jpg"):
+            self.assertFalse((show/name).exists(), name)
+        # Everything else stays: other kinds, the logo not asked for, files with other names, videos and NFOs.
+        for path in (movie/"poster.jpg", movie/"fanart.jpg", show/"poster.jpg", show/"season01-poster.jpg"):
+            self.assertEqual(path.read_bytes(), made[path])
+        self.assertEqual((movie/"clearlogo.png").read_bytes(), PNG)
+        self.assertEqual((show/"folder.jpg").read_bytes(), b"not a name Tag uses")
+        self.assertTrue((show/"Season 01"/"S01E09-thumb.jpg").is_file())
+        self.assertTrue((show/"Season 01"/"S01E01.mkv").is_file() and (show/"tvshow.nfo").is_file() and (movie/"movie.nfo").is_file())
+        self.assertEqual(sorted(p.name for p in show.rglob(".tag-*")), [])
+        self.assertEqual(service.cleanup_counts()["banner"]["files"], 0)
+        # Settings shows what the kept copies take up.
+        kept = service.kept_size()
+        self.assertEqual(kept, {"files": 5, "bytes": sum(len(made[show/name]) for name in ("banner.jpg", "season01-banner.jpg",
+                         "season-specials-banner.jpg", "Season 01/S01E01-thumb.jpg", "Season 01/S01E02-thumb.jpg"))})
+        self.assertEqual(service.public_settings()["kept"], kept)
+        # Each removed file is an earlier version of its place and can be put back, byte for byte.
+        service.scan(now=200)
+        ids = {m["folder"]: m["id"] for m in service.library()["movies"]}
+        show_id = ids["Foundation (2021)"]
+        missing = {item["kind"] for entry in service.library()["movies"] for item in entry["missing"]}
+        self.assertFalse(missing & {"banner", "thumb", "logo"})  # what was removed does not count as missing
+        for kind, where, path in (("banner", {}, show/"banner.jpg"), ("season-banner", {"season": "1"}, show/"season01-banner.jpg"),
+                                  ("season-banner", {"season": "0"}, show/"season-specials-banner.jpg"),
+                                  ("thumb", {"episode": "Season 01/S01E02.mkv"}, show/"Season 01"/"S01E02-thumb.jpg")):
+            kept = service.backups(show_id, kind, **where)
+            self.assertEqual((kept["current"], len(kept["versions"])), (False, 1), kind)
+            service.restore(show_id, kind, kept["versions"][0]["name"], **where)
+            self.assertEqual(path.read_bytes(), made[path])
+        # The logo, asked for on its own.
+        state = service.cleanup_start(["logo"], wait=True)
+        self.assertEqual((state["removed"], state["by_kind"]), (1, {"logo": 1}))
+        self.assertFalse((movie/"clearlogo.png").exists())
+        service.scan(now=300)
+        self.assertEqual(service.get(ids["Example (2020)"])["status"], "missing")
+        kept = service.backups(ids["Example (2020)"], "logo")
+        self.assertEqual(len(kept["versions"]), 1)
+        service.restore(ids["Example (2020)"], "logo", kept["versions"][0]["name"])
+        self.assertEqual((movie/"clearlogo.png").read_bytes(), PNG)
+        # A kind switched on again is no longer removable; a file that changes while it is copied stays.
+        service.save_settings({"artwork": {"banner": True}})
+        with self.assertRaises(app.TagError):
+            service.cleanup_start(["banner"], wait=True)
+        self.assertTrue((show/"banner.jpg").is_file())
+        self.assertIsNone(app.remove_file(self.tv, "Foundation (2021)", "missing.jpg", self.data, show_id, "x-20260101T000000Z-00000000.jpg"))
+        (show/"link.jpg").symlink_to(show/"poster.jpg")
+        self.assertIsNone(app.remove_file(self.tv, "Foundation (2021)", "link.jpg", self.data, show_id, "y-20260101T000000Z-00000000.jpg"))
+        self.assertTrue((show/"poster.jpg").is_file() and (show/"link.jpg").is_symlink())
+        self.assertFalse(list((self.data/"backups"/show_id).glob("[xy]-*")))
+
+    def test_kept_copies_can_be_deleted_for_good(self):
+        movie = self.movie()
+        show = self.series()
+        (movie/"poster.jpg").write_bytes(jpeg(1000, 1500, b"movie"))
+        (show/"banner.jpg").write_bytes(jpeg(1000, 185, b"show"))
+        (movie/"clearlogo.png").write_bytes(png(10))
+        service = self.create_app(auto_fetch=False, tv_root=self.tv)
+        service.scan(now=100)
+        service.save_settings({"artwork": {"poster": False, "banner": False, "logo": False}})
+        service.cleanup_start(["poster", "banner", "logo"], wait=True)
+        ids = {m["folder"]: m["id"] for m in service.library()["movies"]}
+        backups = self.data/"backups"
+        (backups/"stray.txt").write_text("not a kept copy")
+        outside = self.data/"outside.jpg"
+        outside.write_bytes(b"outside")
+        (backups/ids["Example (2020)"]/"link.jpg").symlink_to(outside)
+        before = service.kept_size()
+        self.assertEqual(before["files"], 4)  # 3 copies and the stray file
+        media = {p: p.read_bytes() for root in (self.root, self.tv) for p in root.rglob("*") if p.is_file()}
+        database = {p: p.read_bytes() for p in self.data.iterdir() if p.is_file() and p.name == "settings.json"}
+        for bad in (None, False, "yes", 1):
+            with self.assertRaises(app.TagError):
+                service.kept_delete(bad)
+        self.assertEqual(service.kept_size(), before)
+        service.cleanup_state["running"] = True
+        with self.assertRaises(app.TagError):
+            service.kept_delete(True)
+        service.cleanup_state["running"] = False
+        done = service.kept_delete(True)
+        self.assertEqual((done["deleted"], done["failed"]), (3, 0))
+        self.assertEqual(done["bytes"], before["bytes"] - len("not a kept copy"))
+        self.assertEqual(done["kept"], {"files": 1, "bytes": len("not a kept copy")})
+        # Only the copies went: the media folders, settings, the stray file and what a link points at are as before.
+        self.assertEqual({p: p.read_bytes() for root in (self.root, self.tv) for p in root.rglob("*") if p.is_file()}, media)
+        self.assertEqual({p: p.read_bytes() for p in database}, database)
+        self.assertEqual(outside.read_bytes(), b"outside")
+        self.assertTrue((backups/"stray.txt").is_file() and (backups/ids["Example (2020)"]/"link.jpg").is_symlink())
+        self.assertFalse((backups/ids["Foundation (2021)"]).exists())  # an emptied title folder is removed
+        self.assertEqual(service.backups(ids["Foundation (2021)"], "banner")["versions"], [])
+        self.assertEqual(service.backups(ids["Example (2020)"], "logo")["versions"], [])
+        self.assertEqual(service.kept_delete(True)["deleted"], 0)
+        # New copies are kept again afterwards.
+        (show/"banner.jpg").write_bytes(jpeg(1000, 185, b"again"))
+        service.cleanup_start(["banner"], wait=True)
+        self.assertEqual(len(service.backups(ids["Foundation (2021)"], "banner")["versions"]), 1)
+
+    def test_artwork_removed_by_another_program_is_noticed_at_the_next_scan(self):
+        # The Tag skill (or anyone) removes pictures straight from the folders: Tag needs no telling, the next scan sees it.
+        movie = self.movie()
+        show = self.series()
+        for path, size in ((movie/"poster.jpg", (1000, 1500)), (movie/"fanart.jpg", (1920, 1080)), (show/"poster.jpg", (1000, 1500)),
+                           (show/"fanart.jpg", (1920, 1080)), (show/"banner.jpg", (1000, 185)), (show/"season01-poster.jpg", (1000, 1500)),
+                           (show/"Season 01"/"S01E01-thumb.jpg", (1280, 720))):
+            path.write_bytes(jpeg(*size))
+        (show/"Season 01"/"S01E01.nfo").write_text("<episodedetails><title>One</title><season>1</season><episode>1</episode></episodedetails>")
+        for folder in (movie, show):
+            (folder/"clearlogo.png").write_bytes(png(10))
+        self.services.existing = [{"path": "/movies/Example (2020)", "tmdbId": 550}, {"path": "/tv/Foundation (2021)", "tvdbId": 366972}]
+        service = self.create_app(auto_fetch=True, tv_root=self.tv)
+        service.save_settings({"artwork": {"poster": False, "season-poster": False}})
+        service.scan(now=100)
+        service.scan(now=1000)
+        rows = {m["folder"]: m for m in service.library()["movies"]}
+        self.assertTrue(all(row["has_poster"] and not row["missing"] for row in rows.values()), [row["missing"] for row in rows.values()])
+        stored = {folder: service.get(row["id"])["fingerprint"] for folder, row in rows.items()}
+        for path in (movie/"poster.jpg", show/"poster.jpg", show/"season01-poster.jpg"):
+            path.unlink()
+        service.scan(now=2000)
+        rows = {m["folder"]: m for m in service.library()["movies"]}
+        for folder, row in rows.items():
+            self.assertFalse(row["has_poster"], folder)       # the list shows the poster is gone
+            self.assertEqual(row["missing"], [], folder)      # switched off, so it is not missing
+            self.assertEqual(service.get(row["id"])["fingerprint"], stored[folder])  # and the title does not count as changed
+        self.assertEqual(service.get(rows["Foundation (2021)"]["id"])["missing_season_posters"], 1)
+        self.assertFalse(service.fill_one(now=5000))          # nothing is fetched again
+        self.assertFalse(service.process_one())
+        self.assertFalse((movie/"poster.jpg").exists() or (show/"poster.jpg").exists() or (show/"season01-poster.jpg").exists())
+        # A logo removed the same way, with logos switched off: the row says so and nothing is queued.
+        service.save_settings({"artwork": {"logo": False}})
+        (movie/"clearlogo.png").unlink()
+        service.scan(now=6000)
+        row = {m["folder"]: m for m in service.library()["movies"]}["Example (2020)"]
+        self.assertEqual((row["has_logo"], row["status"], row["missing"]), (False, "missing", []))
+        self.assertFalse(service.process_one())
+        # With a kind still switched ON in the app, a removed file counts as missing and Tag gets it again.
+        (show/"banner.jpg").unlink()
+        service.scan(now=7000)
+        row = {m["folder"]: m for m in service.library()["movies"]}["Foundation (2021)"]
+        self.assertEqual([item["kind"] for item in row["missing"]], ["banner"])
+        self.assertTrue(service.fill_one(now=8000))
+        self.assertTrue((show/"banner.jpg").is_file())
 
     def test_manual_fill_works_with_automatic_filling_off(self):
         movie = self.movie()
